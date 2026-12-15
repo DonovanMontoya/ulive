@@ -1,0 +1,1295 @@
+#!/usr/bin/env python3
+"""ulive: many agents working on one Unity project through the one Editor a person has open.
+
+No project copies. Each agent gets a small private area under the project's Library that
+holds only the files it has changed. Its scripts are compiled against the live project
+without an Editor, merged three ways when they land, and written into the project in
+batches so the Editor reloads once per batch, not once per edit. Scenes and prefabs are
+changed through the live Editor's command server, so one Editor assigns every object id.
+
+Everything ulive keeps is in <project>/Library/AgentWork, which no version control tracks.
+Python 3.8+, standard library only. Needs the `uslot` file next to it.
+"""
+import argparse
+import collections
+import contextlib
+import concurrent.futures
+import difflib
+import glob
+import importlib.machinery
+import importlib.util
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+_loader = importlib.machinery.SourceFileLoader("uslot", str(Path(__file__).resolve().parent / "uslot"))
+us = importlib.util.module_from_spec(importlib.util.spec_from_loader("uslot", _loader))
+_loader.exec_module(us)
+
+Fail, say, locked, read_json, write_json = us.Fail, us.say, us.locked, us.read_json, us.write_json
+
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,40}$")
+OFF_LIMITS = ("Library", "Temp", "Logs", "obj", "UserSettings")
+LIVE_ONLY = (".unity", ".prefab")  # the open Editor owns these; change them through it
+SCRIPT_EXT = (".cs", ".asmdef", ".asmref", ".rsp")
+ERROR_RE = re.compile(r"^(.*?)\((\d+),(\d+)\): error (\w+): (.*)$")
+
+
+def stale_hours():
+    return float(os.environ.get("ULIVE_STALE_HOURS", "24"))
+
+
+def settle_secs():
+    return float(os.environ.get("ULIVE_SETTLE_MS", "400")) / 1000.0
+
+
+def batch_secs():
+    """Longest a refresh waits for other landings already under way."""
+    return float(os.environ.get("ULIVE_BATCH_MS", "20000")) / 1000.0
+
+
+# ---------------------------------------------------------------- state
+
+def work_home(project):
+    return Path(project) / "Library" / "AgentWork"
+
+
+def resolve_project(args):
+    start = getattr(args, "project", None) or os.environ.get("ULIVE_PROJECT") or \
+        os.environ.get("UNITY_PROJECT_PATH") or os.getcwd()
+    p = us.find_project(start)
+    if not p:
+        raise Fail("no Unity project at or above %s; pass --project" % start)
+    return p
+
+
+class Agent:
+    def __init__(self, project, name):
+        if not NAME_RE.match(name or ""):
+            raise Fail("agent names use letters, digits, '.', '_' and '-': %r" % name)
+        self.project, self.name = Path(project), name
+        self.home = work_home(project) / "agents" / name
+        self.files, self.base = self.home / "files", self.home / "base"
+        self.meta = read_json(self.home / "meta.json", None)
+
+    @property
+    def exists(self):
+        return self.meta is not None
+
+    def save(self):
+        write_json(self.home / "meta.json", self.meta)
+
+    def touch(self):
+        self.meta["last_used"] = time.time()
+        self.save()
+
+    def checked_out(self):
+        out = []
+        for d, _, names in os.walk(self.files):
+            out += [os.path.relpath(os.path.join(d, n), self.files) for n in names if n not in us.IGNORED_NAMES]
+        return sorted(out)
+
+    def changes(self):
+        """{project-relative path: 'A' | 'M' | 'D'} for what this agent would land."""
+        out = {}
+        for rel in self.checked_out():
+            if rel in self.meta.get("moves", {}):
+                out[rel] = "A"
+            elif not (self.base / rel).is_file():
+                out[rel] = "A"
+            elif not us.same(self.files / rel, self.base / rel):
+                out[rel] = "M"
+        for rel in self.meta.get("deleted", []):
+            out[rel] = "D"
+        return out
+
+    def view(self):
+        """What the compiler should read in place of the project's files."""
+        v = {rel: str(self.files / rel) for rel in self.checked_out()}
+        for rel in self.meta.get("deleted", []):
+            v[rel] = None
+        return v
+
+
+def need_agent(args):
+    project = resolve_project(args)
+    name = args.agent or os.environ.get("ULIVE_AGENT")
+    if not name:
+        raise Fail("which agent? pass its name or set ULIVE_AGENT")
+    a = Agent(project, name)
+    if not a.exists:
+        raise Fail("no agent %r here; run `ulive join %s`" % (name, name))
+    return a
+
+
+def all_agents(project):
+    root = work_home(project) / "agents"
+    out = [Agent(project, d.name) for d in sorted(root.iterdir())] if root.is_dir() else []
+    return [a for a in out if a.exists]
+
+
+def rel_path(project, raw):
+    p = Path(raw)
+    if not p.is_absolute():
+        p = Path(project) / p
+    p = Path(os.path.normpath(str(p)))
+    try:
+        rel = p.relative_to(Path(os.path.normpath(str(project))))
+    except ValueError:
+        try:
+            rel = p.resolve().relative_to(Path(project).resolve())
+        except ValueError:
+            raise Fail("%s is outside the project" % raw)
+    rel = str(rel)
+    if rel in (".", "") or rel.split(os.sep)[0] in OFF_LIMITS:
+        raise Fail("%s is not a project file agents can change" % raw)
+    return rel
+
+
+def journal(project, entry):
+    entry["at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    with open(work_home(project) / "journal.jsonl", "a") as f:
+        f.write(us.json.dumps(entry) + "\n")
+
+
+def age(seconds):
+    for unit, size in (("d", 86400), ("h", 3600), ("m", 60)):
+        if seconds >= size:
+            return "%d%s" % (seconds // size, unit)
+    return "%ds" % seconds
+
+
+# ---------------------------------------------------------------- the live Editor
+
+def unity_cmd(project, rest, timeout=120):
+    try:
+        cli = us.unity_cli()
+    except Fail:
+        return 127, "the `unity` CLI is not installed"
+    env = dict(os.environ, UNITY_PROJECT_PATH=str(project), UNITY_NO_BANNER="1")
+    try:
+        r = subprocess.run([cli, "--no-banner", "command"] + rest, env=env, stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, text=True, errors="replace", timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return 124, "timed out"
+    return r.returncode, r.stdout
+
+
+def editor_pid(project):
+    """Process id of the Editor that has this project open, or None."""
+    pid = (read_json(Path(project) / "Library" / "EditorInstance.json") or {}).get("process_id")
+    if pid:
+        try:
+            os.kill(int(pid), 0)
+            return int(pid)
+        except (OSError, ValueError):
+            pass
+    if os.name == "nt":
+        return None
+    want = ("-projectpath %s" % project).lower()
+    r = subprocess.run(["ps", "-axo", "pid=,command="], stdout=subprocess.PIPE, text=True, errors="replace")
+    for line in r.stdout.splitlines():
+        low = line.lower()
+        if want in low and "assetimportworker" not in low and (low.endswith(want) or want + " " in low):
+            return int(line.split()[0])
+    return None
+
+
+def editor_state(project):
+    """None when no Editor has this project open, else a dict of its status fields."""
+    pid = editor_pid(project)
+    if not pid:
+        return None
+    if os.name != "nt":
+        r = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], stdout=subprocess.PIPE, text=True, errors="replace")
+        low = r.stdout.lower()
+        if " -quit" in low or " -runtests" in low:
+            return {"status": "batch"}  # a build or test run that exits by itself
+    rc, out = unity_cmd(project, ["editor", "status"], timeout=20)
+    if rc != 0:
+        return {"status": "busy"}  # reloading, or it has no command server
+    return dict(re.findall(r"^(\w+):\s*(.*)$", out, re.M))
+
+
+@contextlib.contextmanager
+def landing(project):
+    """Marks this process as landing, so a refresh can wait for the whole batch."""
+    d = work_home(project) / "landers"
+    d.mkdir(parents=True, exist_ok=True)
+    me = d / str(os.getpid())
+    me.write_text("")
+    try:
+        yield
+    finally:
+        with contextlib.suppress(OSError):
+            me.unlink()
+
+
+def others_landing(project):
+    n = 0
+    for f in (work_home(project) / "landers").glob("*"):
+        try:
+            os.kill(int(f.name), 0)
+            n += f.name != str(os.getpid())
+        except (OSError, ValueError):
+            with contextlib.suppress(OSError):
+                f.unlink()
+    return n
+
+
+def wait_ready(project, timeout=180):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        st = editor_state(project)
+        if st is None:
+            return False
+        if st.get("status") in ("ready", "playing") and st.get("compiling") == "false":
+            return True
+        time.sleep(0.3)
+    return False
+
+
+def gate(project):
+    """Why a landing has to wait right now, or None."""
+    hold = read_json(work_home(project) / "hold.json")
+    if hold is not None:
+        return "held by %s" % hold.get("by", "someone")
+    st = editor_state(project)
+    if st and st.get("status") == "batch":
+        return "a batch build or test run has the project open"
+    if st and st.get("playMode", "stopped") != "stopped":
+        return "the Editor is in Play mode"
+    return None
+
+
+def refresh_editor(project, landed_at, scripts):
+    """Ask the Editor to pick up landed files. Landings close together share one refresh."""
+    home = work_home(project)
+    st = editor_state(project)
+    if st is None:
+        return "no Editor has the project open; it will import the changes when it starts"
+    if st.get("status") == "batch":
+        return "a batch run has the project open; nothing to refresh"
+    time.sleep(settle_secs())
+    with locked(home / "refresh.lock"):
+        deadline = time.time() + batch_secs()
+        while others_landing(project) and time.time() < deadline:
+            time.sleep(0.2)  # one reload for everything landing right now
+        done = read_json(home / "refresh.json", {}).get("at", 0)
+        if done >= landed_at:
+            return "another landing's refresh covers this one"
+        wait_ready(project)
+        write_json(home / "refresh.json", {"at": time.time()})
+        if scripts:
+            rc, out = unity_cmd(project, ["script", "recompile"])
+        else:
+            rc, out = unity_cmd(project, ["script", "eval", "--code", "UnityEditor.AssetDatabase.Refresh(); return 1;"])
+        if rc != 0:
+            return "the Editor did not take the refresh (%s); it will on its next refresh" % out.strip()[-120:]
+    return "Editor refreshed"
+
+
+# ---------------------------------------------------------------- compile
+
+def load_assemblies(project):
+    project = Path(project)
+    dags = [d for d in glob.glob(str(project / "Library" / "Bee" / "artifacts" / "*E.dag")) if os.path.isdir(d)]
+    if not dags:
+        return None
+    dag = Path(max(dags, key=os.path.getmtime))
+    asm = {}
+    for f in sorted(dag.glob("*.rsp")):
+        if f.name.endswith(".mvfrm.rsp"):
+            continue
+        lines = [l.rstrip("\n") for l in f.read_text().splitlines() if l.strip()]
+        sources = [us.rsp_arg(l) for l in lines if us.is_source(l)]
+        if any(s.startswith(("Assets/", "Packages/")) for s in sources):
+            asm[f.stem] = {"opts": [l for l in lines if not us.is_source(l)], "sources": sources}
+    if not asm:
+        return None
+    # Scripts added since the Editor last compiled are not in its lists yet.
+    known = {s for a in asm.values() for s in a["sources"]}
+    listed = {n: list(a["sources"]) for n, a in asm.items()}
+    cache = {}
+    for top in ("Assets", "Packages"):
+        for dirpath, dirnames, filenames in os.walk(project / top, followlinks=True):
+            dirnames[:] = [d for d in dirnames if not (d.startswith(".") or d.endswith("~"))]
+            for fn in filenames:
+                rel = os.path.relpath(os.path.join(dirpath, fn), project)
+                if fn.endswith(".cs") and rel not in known and not us.unity_ignores(rel):
+                    owner = us.owning_assembly(project, rel, cache)
+                    if owner in asm:
+                        asm[owner]["sources"].append(rel)
+    ref_of = {"%s/%s.ref.dll" % (os.path.relpath(dag, project), n): n for n in asm}
+    deps = {n: set() for n in asm}
+    for n, a in asm.items():
+        for l in a["opts"]:
+            if l.startswith(("-r:", "-reference:")) and us.rsp_value(l) in ref_of:
+                deps[n].add(ref_of[us.rsp_value(l)])
+    # Assemblies the Editor has not compiled since their sources last changed (landings it
+    # has not picked up yet, or a closed Editor). Their reference dlls on disk are out of
+    # date, so anything checked against them has to rebuild them first.
+    stale = set()
+    for n, a in asm.items():
+        built = dag / (n + ".dll")
+        stamp = built.stat().st_mtime if built.is_file() else 0
+        have = [s for s in a["sources"] if (project / s).is_file()]
+        if sorted(have) != sorted(listed[n]) or any((project / s).stat().st_mtime > stamp for s in have):
+            stale.add(n)
+    return {"project": project, "asm": asm, "deps": deps, "ref_of": ref_of, "cache": cache, "stale": stale}
+
+
+def affected(plan, view):
+    """Assemblies that read a file in the view, plus everything that depends on them."""
+    asm, deps = plan["asm"], plan["deps"]
+    owner_of = {s: n for n, a in asm.items() for s in a["sources"]}
+    want, unknown = set(), []
+    for rel in view:
+        if not rel.endswith(".cs"):
+            continue
+        owner = owner_of.get(rel) or us.owning_assembly(plan["project"], rel, plan["cache"])
+        if owner in asm:
+            want.add(owner)
+            if rel not in owner_of:
+                asm[owner]["sources"].append(rel)
+                owner_of[rel] = owner
+        else:
+            unknown.append((rel, owner))
+    if want:
+        want |= plan["stale"]
+    grew = True
+    while grew:
+        more = {n for n in asm if n not in want and deps[n] & want}
+        grew = bool(more)
+        want |= more
+    return want, unknown
+
+
+def run_compile(plan, want, view, outdir, compiler):
+    project, asm, deps, ref_of = plan["project"], plan["asm"], plan["deps"], plan["ref_of"]
+    host, csc = compiler
+    outdir = Path(outdir)
+    outdir.mkdir(parents=True, exist_ok=True)
+
+    def build(name):
+        a = asm[name]
+        sources = []
+        for s in a["sources"]:
+            if s in view:
+                if view[s] is not None:
+                    sources.append(view[s])
+            elif (project / s).is_file():
+                sources.append(s)
+        if not sources:
+            return ""
+        lines = []
+        for l in a["opts"]:
+            if l.startswith("-out:"):
+                l = '-out:"%s"' % (outdir / (name + ".dll"))
+            elif l.startswith("-refout:"):
+                l = '-refout:"%s"' % (outdir / (name + ".ref.dll"))
+            elif l.startswith(("-r:", "-reference:")) and us.rsp_value(l) in ref_of:
+                dep = outdir / (ref_of[us.rsp_value(l)] + ".ref.dll")
+                if dep.is_file():
+                    l = '-r:"%s"' % dep
+            lines.append(l)
+        lines += ['"%s"' % s for s in sources]
+        rsp = outdir / (name + ".rsp")
+        rsp.write_text("\n".join(lines) + "\n")
+        r = subprocess.run([str(host), str(csc), "@" + str(rsp)], cwd=str(project),
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+        return r.stdout
+
+    back = {os.path.realpath(p): rel for rel, p in view.items() if p}
+    errors = []
+    pending = set(want)
+    while pending:
+        level = [n for n in pending if not (deps[n] & pending)] or sorted(pending)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(level))) as ex:
+            for out in ex.map(build, sorted(level)):
+                for line in out.splitlines():
+                    m = ERROR_RE.match(line)
+                    if m:
+                        f = m.group(1)
+                        f = back.get(os.path.realpath(f if os.path.isabs(f) else os.path.join(str(project), f)), f)
+                        errors.append((f, m.group(4), m.group(5), "%s(%s,%s): error %s: %s"
+                                       % (f, m.group(2), m.group(3), m.group(4), m.group(5))))
+                    elif re.search(r"\berror\b", line):
+                        errors.append(("", "", line, line))
+        pending -= set(level)
+    return errors
+
+
+def check(project, view, label):
+    """Compile the project with the view laid over it. Returns (ok, lines to show)."""
+    if not any(rel.endswith(".cs") for rel in view):
+        return True, ["no script changed; nothing to compile"]
+    plan = load_assemblies(project)
+    if plan is None:
+        if glob.glob(str(Path(project) / "Assets" / "*.gen.csproj")):
+            return True, ["not compiled: this project builds with MSBuild (Unity 7), which ulive does not drive yet"]
+        return True, ["not compiled: no compile data in Library; open the project in an Editor once"]
+    want, unknown = affected(plan, view)
+    notes = ["not checked: %s (assembly %s has no compile data yet)" % (rel, owner) for rel, owner in unknown]
+    if not want:
+        return True, notes + ["nothing to compile"]
+    compiler = us.find_compiler(us.editor_binary(us.unity_version(Path(project))))
+    scratch = Path(tempfile.mkdtemp(prefix="check-", dir=str(work_home(project))))
+    t0 = time.time()
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+            before = ex.submit(run_compile, plan, want, {}, scratch / "before", compiler)
+            after = ex.submit(run_compile, plan, want, view, scratch / "after", compiler)
+            before, after = before.result(), after.result()
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    # The project itself may not compile right now (someone else's half-done work), so
+    # only errors that the view adds count against it.
+    had = collections.Counter(e[:3] for e in before)
+    new = []
+    for e in after:
+        if had[e[:3]] > 0:
+            had[e[:3]] -= 1
+        else:
+            new.append(e[3])
+    took = "%s: %s compiled in %.1fs with no Editor" % (label, ", ".join(sorted(want)), time.time() - t0)
+    if before:
+        notes.append("the project already had %d compile error(s) that are not from this change" % len(before))
+    if new:
+        return False, new + notes + [took + ", %d new error(s)" % len(new)]
+    return True, notes + [took + ", no new errors"]
+
+
+# ---------------------------------------------------------------- commands
+
+def cmd_join(args):
+    project = resolve_project(args)
+    a = Agent(project, args.agent)
+    with locked(work_home(project) / "state.lock"):
+        if not a.exists:
+            with contextlib.suppress(OSError):
+                outcome_file(a).unlink()
+            a.files.mkdir(parents=True, exist_ok=True)
+            a.base.mkdir(parents=True, exist_ok=True)
+            a.meta = {"name": a.name, "created": time.time(), "note": args.note or "", "deleted": [], "moves": {}}
+        elif args.note:
+            a.meta["note"] = args.note
+        a.touch()
+    write_json(work_home(project) / "config.json", {"ulive": str(Path(__file__).resolve()), "python": sys.executable})
+    stale = [x.name for x in all_agents(project)
+             if x.name != a.name and time.time() - x.meta.get("last_used", 0) > stale_hours() * 3600]
+    print("agent:    %s" % a.name)
+    print("project:  %s   (read and search here; do not write here)" % project)
+    print("changes:  %s   (ulive edit PATH puts a file here for you to change)" % a.files)
+    if stale:
+        say("note: idle for over %dh: %s. `ulive ls` shows them; `ulive drop NAME` removes one."
+            % (stale_hours(), ", ".join(stale)))
+    return 0
+
+
+def cmd_edit(args):
+    a = need_agent(args)
+    leases = read_json(work_home(a.project) / "leases.json", {})
+    for raw in args.paths:
+        rel = rel_path(a.project, raw)
+        if rel.endswith(LIVE_ONLY) and not args.offline:
+            raise Fail("%s is a scene or prefab: change it through the Editor (`ulive do`), which keeps object ids "
+                       "unique. Pass --offline only when no Editor has the project open." % rel)
+        for res, who in leases.items():
+            if who != a.name and overlaps(rel, res):
+                raise Fail("%s is leased by agent %s" % (rel, who))
+        src, dst = a.project / rel, a.files / rel
+        if dst.is_file():
+            print(dst)
+            continue
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if src.is_file():
+            us.copy_file(src, a.base / rel)
+            us.copy_file(src, dst)
+            us.make_writable(dst)
+        if rel in a.meta["deleted"]:
+            a.meta["deleted"].remove(rel)
+        print(dst)
+    a.touch()
+    return 0
+
+
+def cmd_rm(args):
+    a = need_agent(args)
+    for raw in args.paths:
+        rel = rel_path(a.project, raw)
+        if (a.files / rel).is_file():
+            (a.files / rel).unlink()
+        if (a.project / rel).is_file():
+            if not (a.base / rel).is_file():
+                us.copy_file(a.project / rel, a.base / rel)
+            if rel not in a.meta["deleted"]:
+                a.meta["deleted"].append(rel)
+        a.meta["moves"].pop(rel, None)
+    a.touch()
+    return 0
+
+
+def cmd_mv(args):
+    a = need_agent(args)
+    src, dst = rel_path(a.project, args.src), rel_path(a.project, args.dst)
+    if not (a.project / src).is_file() and not (a.files / src).is_file():
+        raise Fail("%s does not exist" % src)
+    if (a.project / dst).exists() or (a.files / dst).exists():
+        raise Fail("%s already exists" % dst)
+    if not (a.files / src).is_file():
+        us.copy_file(a.project / src, a.base / src)
+        us.copy_file(a.project / src, a.files / src)
+    (a.files / dst).parent.mkdir(parents=True, exist_ok=True)
+    os.replace(a.files / src, a.files / dst)
+    us.prune_empty(a.files / src, a.files)
+    if (a.project / src).is_file():
+        a.meta["moves"][dst] = src  # keeps the asset's .meta, and so its GUID
+        if src not in a.meta["deleted"]:
+            a.meta["deleted"].append(src)
+    a.touch()
+    print(a.files / dst)
+    return 0
+
+
+def cmd_diff(args):
+    a = need_agent(args)
+    ch = a.changes()
+    for rel, kind in sorted(ch.items()):
+        print("%s %s" % (kind, rel))
+        if args.patch and kind != "D" and us.is_text(a.files / rel):
+            old = (a.base / rel).read_text(errors="replace").splitlines(True) if kind == "M" else []
+            new = (a.files / rel).read_text(errors="replace").splitlines(True)
+            sys.stdout.writelines(difflib.unified_diff(old, new, "project/" + rel, a.name + "/" + rel))
+    if not ch:
+        say("no changes")
+    return 0
+
+
+def cmd_check(args):
+    a = need_agent(args)
+    a.touch()
+    ok, lines = check(a.project, a.view(), a.name)
+    show(lines)
+    return 0 if ok else 1
+
+
+def live_file(a, rel, shadow):
+    """The project's current version of rel, counting what earlier landings in this batch staged."""
+    if rel in shadow:
+        return shadow[rel]
+    p = a.project / rel
+    return p if p.exists() else None
+
+
+def plan_landing(a, scratch, shadow):
+    """Merge the agent's changes onto the project as it is now. Nothing is written to the project."""
+    shadow = shadow or {}
+    binary = None
+    try:
+        binary = us.editor_binary(us.unity_version(a.project))
+    except Fail:
+        pass
+    plan = []  # (rel, action, staged file or reason)
+    moves = a.meta.get("moves", {})
+
+    def out_for(rel):
+        return scratch / ("%s-%d%s" % (a.name, len(plan), Path(rel).suffix))
+
+    for rel, kind in sorted(a.changes().items()):
+        mine, base = a.files / rel, a.base / rel
+        live = live_file(a, rel, shadow)
+        if kind == "D":
+            if rel in moves.values():
+                continue  # handled with the move's destination
+            if live is None:
+                plan.append((rel, "same", None))
+            elif us.same(live, base):
+                plan.append((rel, "delete", None))
+            else:
+                plan.append((rel, "conflict", "you delete it, but it changed in the project since you took it"))
+            continue
+        src = moves.get(rel)
+        if src:
+            live_src, base_src = live_file(a, src, shadow), a.base / src
+            if live is not None:
+                plan.append((rel, "conflict", "the project already has a file at this new path"))
+            elif live_src is None:
+                plan.append((rel, "conflict", "%s was deleted in the project" % src))
+            elif us.same(live_src, base_src):
+                plan.append((rel, "move", str(mine)))
+            else:
+                out = out_for(rel)
+                how = us.merge3(live_src, base_src, mine, binary, out)
+                plan.append((rel, "move", str(out)) if how == "clean" else
+                            (rel, "conflict", "%s changed in the project and the merge needs a person" % src))
+            continue
+        if kind == "A":
+            if live is None:
+                plan.append((rel, "write", str(mine)))
+            elif us.same(live, mine):
+                plan.append((rel, "same", None))
+            else:
+                plan.append((rel, "conflict", "the project already has a different file at this path"))
+        elif live is None:
+            plan.append((rel, "conflict", "you changed it, but it was deleted in the project"))
+        elif us.same(live, base):
+            plan.append((rel, "write", str(mine)))
+        elif us.same(live, mine):
+            plan.append((rel, "same", None))
+        else:
+            out = out_for(rel)
+            how = us.merge3(live, base, mine, binary, out)
+            if how == "clean":
+                plan.append((rel, "merge", str(out)))
+            else:
+                plan.append((rel, "conflict", "it changed in the project too and the two edits overlap"))
+    return plan
+
+
+def staged(plan, moves):
+    """What a plan does to the tree: {rel: file to read, or None when the path goes away}."""
+    out = {}
+    for rel, action, p in plan:
+        if action in ("write", "merge", "move"):
+            out[rel] = Path(p)
+        elif action == "delete":
+            out[rel] = None
+        if action == "move":
+            out[moves[rel]] = None
+    return out
+
+
+def put(dst, src):
+    dst = Path(dst)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(dst.name + ".ulive-tmp")
+    shutil.copyfile(str(src), str(tmp))
+    if dst.exists():
+        us.make_writable(dst)
+        shutil.copymode(str(dst), str(tmp))
+    os.replace(tmp, dst)
+
+
+def write_plan(a, plan):
+    written = []
+    moves = a.meta.get("moves", {})
+    for rel, action, p in plan:
+        dst = a.project / rel
+        if action == "delete":
+            if dst.exists():
+                us.make_writable(dst)
+                dst.unlink()
+            meta = dst.with_name(dst.name + ".meta")
+            if meta.is_file():
+                meta.unlink()
+        elif action == "move":
+            src = a.project / moves[rel]
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            smeta, dmeta = src.with_name(src.name + ".meta"), dst.with_name(dst.name + ".meta")
+            if smeta.is_file() and not dmeta.exists():
+                os.replace(smeta, dmeta)
+            put(dst, p)
+            if src.exists():
+                us.make_writable(src)
+                src.unlink()
+        elif action in ("write", "merge"):
+            put(dst, p)
+        else:
+            continue
+        written.append({"path": rel, "how": action})
+    journal(a.project, {"agent": a.name, "note": a.meta.get("note", ""), "files": written})
+    return written
+
+
+def land_batch(project, agents, verify=True, write=True):
+    """Plan each agent on top of the ones before it, compile the lot once, then write.
+
+    Caller holds land.lock. Returns {agent name: (exit code, lines, written paths)}."""
+    home = work_home(project)
+    leases = read_json(home / "leases.json", {})
+    scratch = Path(tempfile.mkdtemp(prefix="land-", dir=str(home)))
+    results, shadow, plans = {}, {}, []
+    try:
+        for a in agents:
+            ch = a.changes()
+            if not ch:
+                results[a.name] = (0, ["nothing to land"], [])
+                continue
+            taken = [(rel, who) for rel in ch for res, who in leases.items() if who != a.name and overlaps(rel, res)]
+            if taken:
+                results[a.name] = (3, ["%s is leased by agent %s" % t for t in taken], [])
+                continue
+            plan = plan_landing(a, scratch, shadow)
+            bad = [(rel, why) for rel, action, why in plan if action == "conflict"]
+            if bad:
+                results[a.name] = (2, ["conflict: %s: %s" % b for b in bad] + [
+                    "run `ulive sync %s` to bring the project's version into your files, fix them, and land again"
+                    % a.name], [])
+                continue
+            shadow.update(staged(plan, a.meta.get("moves", {})))
+            plans.append((a, plan))
+        notes = []
+        if plans and verify:
+            view = {rel: (str(p) if p else None) for rel, p in shadow.items()}
+            ok, lines = check(project, view, ", ".join(a.name for a, _ in plans))
+            if not ok and len(plans) == 1:
+                results[plans[0][0].name] = (1, lines + ["not landed: the merged result adds compile errors"], [])
+                return results
+            if not ok:
+                # Something in the batch breaks the build. When every new error is in a file
+                # some agent staged, those agents are refused and the rest go again as a
+                # batch. Otherwise land one at a time to find which change is at fault.
+                owner = {}
+                for a, plan in plans:
+                    for rel in staged(plan, a.meta.get("moves", {})):
+                        owner.setdefault(rel, set()).add(a.name)
+                errors = [l for l in lines if ERROR_RE.match(l)]
+                blamed = {l: owner.get(ERROR_RE.match(l).group(1)) for l in errors}
+                at_fault = set().union(*[names for names in blamed.values() if names])
+                if all(blamed.values()) and at_fault and len(at_fault) < len(plans):
+                    for name in at_fault:
+                        results[name] = (1, [l for l, names in blamed.items() if name in names] +
+                                         ["not landed: the merged result adds compile errors"], [])
+                    results.update(land_batch(project, [a for a, _ in plans if a.name not in at_fault], verify, write))
+                else:
+                    for a, _ in plans:
+                        results.update(land_batch(project, [a], verify, write))
+                return results
+            notes = [l for l in lines if not ERROR_RE.match(l)]
+        elif plans:
+            notes = ["compile check skipped"]
+        for a, plan in plans:
+            if not write:
+                results[a.name] = (0, notes, [])
+                continue
+            written = write_plan(a, plan)
+            merged = [w["path"] for w in written if w["how"] == "merge"]
+            results[a.name] = (0, notes + ["landed %d file(s) from %s%s" % (
+                len(written), a.name, ", merged with other edits: " + ", ".join(merged) if merged else "")],
+                [w["path"] for w in written])
+        return results
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+def retire(a):
+    with locked(work_home(a.project) / "state.lock"):
+        leases = read_json(work_home(a.project) / "leases.json", {})
+        kept = {r: w for r, w in leases.items() if w != a.name}
+        if kept != leases:
+            write_json(work_home(a.project) / "leases.json", kept)
+    shutil.rmtree(a.home, ignore_errors=True)
+
+
+def outcome_file(a):
+    return work_home(a.project) / "outcomes" / (a.name + ".json")
+
+
+def process_queue(project, only=None, verify=True):
+    """Land every queued agent as one batch. Caller holds land.lock.
+
+    Returns (names landed, whether scripts were written, when)."""
+    queued = sorted([a for a in all_agents(project) if a.meta.get("queued") and (only is None or a.name in only)],
+                    key=lambda a: a.meta["queued"])
+    results = land_batch(project, queued, verify=verify)
+    landed, scripts = [], False
+    for a in queued:
+        rc, lines, written = results[a.name]
+        write_json(outcome_file(a), {"rc": rc, "lines": lines, "written": written, "at": time.time()})
+        if rc != 0:
+            a.meta.pop("queued", None)
+            a.meta["rejected"] = lines[-6:]
+            a.save()
+            continue
+        landed.append(a.name)
+        scripts = scripts or any(p.endswith(SCRIPT_EXT) for p in written)
+        if a.meta.get("keep"):
+            for rel in a.checked_out():  # what landed is the new starting point
+                if (a.project / rel).is_file():
+                    us.copy_file(a.project / rel, a.base / rel)
+                    us.copy_file(a.project / rel, a.files / rel)
+            a.meta.update(deleted=[], moves={})
+            a.meta.pop("queued", None)
+            a.touch()
+        else:
+            retire(a)
+    return landed, scripts, time.time()
+
+
+def show(lines):
+    for l in lines:
+        print(l) if ERROR_RE.match(l) else say(l)
+
+
+def cmd_land(args):
+    project = resolve_project(args)
+    name = args.agent or os.environ.get("ULIVE_AGENT")
+    if not name:
+        raise Fail("which agent? pass its name or set ULIVE_AGENT")
+    a = Agent(project, name)
+    home, outcome = work_home(project), outcome_file(a)
+    if not a.exists:
+        # Its work already landed and its area is gone. An agent that asks again (its
+        # first call timed out, say) gets the result, not an error.
+        res = read_json(outcome)
+        if res is None:
+            raise Fail("no agent %r here; run `ulive join %s`" % (name, name))
+        say("%s has already landed; this is the result of that landing" % name)
+        show(res["lines"])
+        return res["rc"]
+    waiting = bool(a.meta.get("queued")) and not outcome.is_file()
+    if not waiting:
+        with contextlib.suppress(OSError):
+            outcome.unlink()  # left by an earlier landing of this name
+        if not a.changes():
+            say("nothing to land")
+            return 0
+        # Queue first: whoever holds the lock lands everything queued as one batch, with
+        # one compile and one Editor refresh, and leaves each agent its outcome.
+        a.meta["queued"] = time.time()
+        a.meta["keep"] = bool(args.keep)
+        a.meta.pop("rejected", None)
+        a.save()
+    batch_scripts, held = False, None
+    with landing(project), locked(home / "land.lock"):
+        if not outcome.is_file():
+            a = Agent(project, a.name)
+            held = None if args.now else gate(project)
+            if held:
+                # Check now, so the agent hears about conflicts and errors while it can still act.
+                rc, lines, _ = land_batch(project, [a], verify=not args.no_verify, write=False)[a.name]
+                if rc != 0:
+                    a.meta.pop("queued", None)
+                    a.save()
+                    show(lines)
+                    return rc
+            else:
+                alone = args.now or args.no_verify
+                _, batch_scripts, _ = process_queue(project, only=[a.name] if alone else None,
+                                                    verify=not args.no_verify)
+    if held and not outcome.is_file():
+        say("queued: %s. It passed the merge and compile check as things stand, and lands with the next batch." % held)
+        if not args.wait:
+            say("run `ulive land %s --wait` or `ulive ls -v` to learn the final result" % a.name)
+            return 0
+        deadline = time.time() + args.wait_timeout
+        while not outcome.is_file() and time.time() < deadline:
+            time.sleep(0.5)
+        if not outcome.is_file():
+            say("still queued after %ds" % args.wait_timeout)
+            return 5
+    res = read_json(outcome, {"rc": 1, "lines": ["the landing left no result"], "written": [], "at": time.time()})
+    show(res["lines"])
+    if res["rc"] != 0:
+        return res["rc"]
+    if res["written"]:
+        scripts = batch_scripts or any(p.endswith(SCRIPT_EXT) for p in res["written"])
+        say(refresh_editor(project, res["at"], scripts))
+        if args.wait and editor_state(project) is not None and not wait_ready(project):
+            say("note: the Editor is not ready yet")
+    return 0
+
+
+def flush(project):
+    """Land every queued agent as one batch with one Editor refresh."""
+    home = work_home(project)
+    owed = home / "refresh.owed"  # a hot swap wrote a script the Editor has not compiled yet
+    if not any(a.meta.get("queued") for a in all_agents(project)):
+        if owed.is_file() and not gate(project):
+            owed.unlink()
+            say(refresh_editor(project, time.time(), True))
+        return 0
+    why = gate(project)
+    if why:
+        say("still waiting: %s" % why)
+        return 0
+    with landing(project), locked(home / "land.lock"):
+        waiting = [a.name for a in all_agents(project) if a.meta.get("queued")]
+        landed, scripts, landed_at = process_queue(project)
+    for name in waiting:
+        if name not in landed:
+            say("%s was not landed; `ulive ls -v` shows why" % name)
+    if landed:
+        say("landed as one batch: " + ", ".join(landed))
+        scripts = scripts or owed.is_file()
+        with contextlib.suppress(OSError):
+            owed.unlink()
+        say(refresh_editor(project, landed_at, scripts))
+    return 0
+
+
+def cmd_flush(args):
+    return flush(resolve_project(args))
+
+
+def cmd_sync(args):
+    """Bring the project's current version into the agent's files, with markers where edits overlap."""
+    a = need_agent(args)
+    scratch = Path(tempfile.mkdtemp(prefix="sync-", dir=str(work_home(a.project))))
+    marked = []
+    try:
+        for rel in a.checked_out():
+            src = a.meta.get("moves", {}).get(rel, rel)
+            live, base, mine = a.project / src, a.base / src, a.files / rel
+            if not live.is_file() or not base.is_file() or us.same(live, base):
+                continue
+            if us.same(mine, base):
+                us.copy_file(live, mine)
+            else:
+                out = scratch / ("m" + Path(rel).suffix)
+                how = us.merge3(mine, base, live, None if rel.endswith(".cs") else us.editor_binary(us.unity_version(a.project)),
+                                out, markers=True)
+                if how is None:
+                    say("cannot merge %s; decide by hand: yours is %s, the project's is %s" % (rel, mine, live))
+                    continue
+                shutil.copyfile(str(out), str(mine))
+                if how == "markers":
+                    marked.append(rel)
+            us.copy_file(live, base)
+            os.utime(mine, None)
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    a.touch()
+    for rel in marked:
+        print(a.files / rel)
+    say("synced; %s" % ("fix the conflict markers (<<<<<<< slot is yours, >>>>>>> origin is the project) in the "
+                         "files listed, then land again" if marked else "no overlapping edits"))
+    return 2 if marked else 0
+
+
+def cmd_drop(args):
+    a = need_agent(args)
+    n = len(a.changes())
+    if n and not args.force:
+        raise Fail("%s has %d change(s) that never landed; pass --force to throw them away" % (a.name, n))
+    retire(a)
+    say("dropped %s" % a.name)
+    return 0
+
+
+def cmd_gc(args):
+    project = resolve_project(args)
+    cutoff = time.time() - args.hours * 3600
+    for a in all_agents(project):
+        idle = a.meta.get("last_used", 0) < cutoff
+        if idle and (args.all or not a.changes()):
+            retire(a)
+            say("removed %s" % a.name)
+        elif idle:
+            say("kept %s: idle, but it has changes that never landed (`ulive gc --all` removes these too)" % a.name)
+    for d in glob.glob(str(work_home(project) / "*-*")):
+        if os.path.isdir(d) and os.path.getmtime(d) < time.time() - 3600:
+            shutil.rmtree(d, ignore_errors=True)  # scratch left by a killed run
+    for f in glob.glob(str(work_home(project) / "outcomes" / "*.json")):
+        if os.path.getmtime(f) < time.time() - 86400:
+            os.unlink(f)  # results nobody came back for
+    return 0
+
+
+def cmd_ls(args):
+    project = resolve_project(args)
+    home = work_home(project)
+    agents = all_agents(project)
+    leases = read_json(home / "leases.json", {})
+    if args.json:
+        print(us.json.dumps({"project": str(project), "hold": read_json(home / "hold.json"), "leases": leases,
+                             "agents": [dict(a.meta, changes=a.changes()) for a in agents]}, indent=2))
+        return 0
+    hold = read_json(home / "hold.json")
+    st = editor_state(project)
+    print("project  %s" % project)
+    print("editor   %s" % ("not open" if st is None else "%s, play mode %s" % (st.get("status"), st.get("playMode", "?"))))
+    print("landing  %s" % ("held by %s" % hold.get("by") if hold else "open"))
+    if not agents:
+        print("agents   none")
+    for a in agents:
+        ch = a.changes()
+        state = "queued" if a.meta.get("queued") else "rejected" if a.meta.get("rejected") else "open"
+        if time.time() - a.meta.get("last_used", 0) > stale_hours() * 3600:
+            state += ", idle"
+        mine = sorted(r for r, w in leases.items() if w == a.name)
+        print("agent    %-18s %-10s %d change(s), used %s ago%s%s" % (
+            a.name, state, len(ch), age(time.time() - a.meta.get("last_used", 0)),
+            "  leases: " + ", ".join(mine) if mine else "", "  # " + a.meta["note"] if a.meta.get("note") else ""))
+        if args.verbose:
+            for rel, kind in sorted(ch.items()):
+                print("           %s %s" % (kind, rel))
+            for l in a.meta.get("rejected", []):
+                print("           ! %s" % l)
+    return 0
+
+
+def cmd_log(args):
+    project = resolve_project(args)
+    path = work_home(project) / "journal.jsonl"
+    lines = path.read_text().splitlines()[-args.count:] if path.is_file() else []
+    for l in lines:
+        e = us.json.loads(l)
+        print("%s  %-16s %s" % (e["at"], e.get("agent", "?"), ", ".join(f["path"] for f in e.get("files", []))))
+    return 0
+
+
+def cmd_hold(args):
+    project = resolve_project(args)
+    write_json(work_home(project) / "hold.json", {"by": args.by or os.environ.get("USER", "someone"), "since": time.time()})
+    say("landings are held; agents keep working and their landings queue. `ulive release` lands them as one batch.")
+    return 0
+
+
+def cmd_release(args):
+    project = resolve_project(args)
+    path = work_home(project) / "hold.json"
+    if path.is_file():
+        path.unlink()
+    return flush(project)
+
+
+def overlaps(a, b):
+    a, b = a.rstrip("/"), b.rstrip("/")
+    if a == b:
+        return True
+    for x, y in ((a, b), (b, a)):
+        if y.startswith(x) and y[len(x)] in "/#":
+            return True
+    return False
+
+
+def cmd_lease(args):
+    a = need_agent(args)
+    home = work_home(a.project)
+    with locked(home / "state.lock"):
+        live = {x.name for x in all_agents(a.project)}
+        leases = {r: w for r, w in read_json(home / "leases.json", {}).items() if w in live}
+        if args.release:
+            leases = {r: w for r, w in leases.items() if not (w == a.name and (not args.resources or r in args.resources))}
+            write_json(home / "leases.json", leases)
+            return 0
+        if not args.resources:
+            for r, w in sorted(leases.items()):
+                print("%-16s %s" % (w, r))
+            return 0
+        res = [r if "#" in r else rel_path(a.project, r) for r in args.resources]
+        blocked = [(r, q, w) for r in res for q, w in leases.items() if w != a.name and overlaps(r, q)]
+        if blocked:
+            for r, q, w in blocked:
+                say("%s is leased by agent %s (%s)" % (r, w, q))
+            return 3
+        for r in res:
+            leases[r] = a.name
+        write_json(home / "leases.json", leases)
+    a.touch()
+    say("leased: " + ", ".join(res))
+    return 0
+
+
+# What agents may run in the Editor everyone shares: changes to objects in the open scene,
+# which stay undoable and unsaved, and read-only queries. Everything else needs --allow.
+SHARED_OK = ("gameobject", "component", "script attach", "scene get_hierarchy", "scene list_open",
+             "asset find", "asset read_text", "asset get_import_settings", "editor status", "editor search",
+             "console", "capture", "pipeline")
+
+# What the `unity` CLI prints when the Editor closes the connection without a result
+# (both texts are in the CLI 1.0.1 binary). `do` exits 75 for it, so it can be told
+# apart from a command the Editor ran and refused.
+DROPPED = ("closed the connection without answering", "closed the connection before the command finished")
+DROPPED_RC = 75
+# A command whose second word starts with one of these (`get_hierarchy`, `find`) changes
+# nothing, so it can be sent again blindly.
+READ_VERBS = ("get", "list", "find", "read", "status", "search", "progress")
+
+NOT_SHARED = (
+    ("editor quit", "it closes the Editor everyone is using"),
+    ("editor.playmode", "Play mode belongs to the person watching"),
+    ("scene open", "it replaces the scene everyone has open"),
+    ("scene create", "it replaces the scene everyone has open"),
+    ("build", "a build blocks every other command; use a uslot"),
+    ("test run", "a test run blocks every other command; use a uslot"),
+    ("package", "it changes the project's packages and reloads everything"),
+    ("script recompile", "landings trigger the reload, once per batch"),
+    ("script create", "it writes a file outside the merge; use `ulive edit` on a new path"),
+    ("script eval", "arbitrary Editor code can change anything, with no record"),
+    ("script run", "arbitrary Editor code can change anything, with no record"),
+    ("script.methodreload", "use `ulive hot`"),
+    ("asset write_text", "it writes a file outside the merge; use `ulive edit`"),
+    ("asset delete", "it removes project files outside the merge; use `ulive rm`"),
+    ("asset move", "it moves project files outside the merge; use `ulive mv`"),
+    ("asset rename", "it moves project files outside the merge; use `ulive mv`"),
+    ("asset copy", "it writes project files outside the merge"),
+    ("asset create", "it writes project files outside the merge"),
+    ("asset create_folder", "it writes project files outside the merge"),
+    ("asset import", "it writes project files outside the merge"),
+    ("asset set_import_settings", "it rewrites a .meta file outside the merge"),
+    ("scene save", "saving the open scene is the person's call"),
+    ("scene set_active", "it changes which scene everyone's new objects go to"),
+    ("scene add_to_build", "it changes project settings"),
+    ("scene remove_from_build", "it changes project settings"),
+    ("editor save_all", "saving is the person's call"),
+    ("editor invoke_menu", "a menu item can open a dialog that stalls the Editor for everyone"),
+    ("prefab", "prefab assets are written to disk at once; a person should approve"),
+    ("settings", "it changes project settings"),
+    ("job batch", "run the commands one at a time so each is checked"),
+)
+
+
+def cmd_do(args):
+    """Run a command in the live Editor, waiting out a reload if one is under way."""
+    a = need_agent(args)
+    rest = [x for x in args.rest if x != "--"] if args.rest[:1] == ["--"] else list(args.rest)
+    if not rest:
+        raise Fail("usage: ulive do NAME -- gameobject create --name Crate")
+    head = " ".join(a for a in rest[:2] if not a.startswith("-"))
+
+    def matches(prefix):
+        return (head + " ").startswith(prefix + " ") or head.startswith(prefix + ".")
+
+    if not args.allow:
+        for prefix, why in NOT_SHARED:
+            if matches(prefix):
+                raise Fail("`%s` is not run for agents: %s. A person can pass --allow." % (prefix, why))
+        if not any(matches(prefix) for prefix in SHARED_OK):
+            raise Fail("`%s` is not on the list of commands agents run in the shared Editor (%s). "
+                       "A person can pass --allow." % (head, ", ".join(SHARED_OK)))
+    a.touch()
+    deadline = time.time() + args.retry
+    reads = len(rest) > 1 and rest[1].split("_")[0] in READ_VERBS
+    while True:
+        rc, out = unity_cmd(a.project, rest, timeout=args.timeout)
+        if rc != 0 and any(h in out for h in us.RELOAD_HINTS) and time.time() < deadline:
+            time.sleep(0.5)
+            continue
+        if rc != 0 and any(d in out for d in DROPPED):
+            # The Editor took the connection and reloaded before answering, so nothing
+            # says whether the command ran. Only a command that changes nothing is safe
+            # to send again without looking.
+            if reads and time.time() < deadline:
+                time.sleep(0.5)
+                continue
+            sys.stdout.write(out)
+            say("the Editor dropped this command, most likely while reloading scripts after a landing. "
+                "It may or may not have run: look first (for example `ulive do %s -- scene get_hierarchy`), "
+                "then run it again if the change is not there." % a.name)
+            return DROPPED_RC
+        sys.stdout.write(out)
+        return rc
+
+
+def cmd_hot(args):
+    """Swap a running [MethodReload] method for the agent's version, without a reload."""
+    a = need_agent(args)
+    rel = rel_path(a.project, args.path)
+    if a.changes().get(rel) != "M":
+        raise Fail("%s is not a file %s has changed" % (rel, a.name))
+    st = editor_state(a.project)
+    if not st or st.get("playMode", "stopped") == "stopped":
+        raise Fail("the Editor is not in Play mode; land the change normally")
+    guard = read_json(work_home(a.project) / "editor.json", {})
+    if not guard.get("playLock") and not args.force:
+        raise Fail("reloads are not held for this Play session, so writing the file could make the Editor reload "
+                   "mid-game. Install the Agents panel (it holds them while playing), or pass --force.")
+    with locked(work_home(a.project) / "land.lock"):
+        scratch = Path(tempfile.mkdtemp(prefix="hot-", dir=str(work_home(a.project))))
+        try:
+            live, out = a.project / rel, scratch / ("h" + Path(rel).suffix)
+            if us.same(live, a.base / rel):
+                staged = a.files / rel
+            elif us.merge3(live, a.base / rel, a.files / rel, None, out) == "clean":
+                staged = out
+            else:
+                raise Fail("%s changed in the project too; run `ulive sync %s` first" % (rel, a.name))
+            ok, lines = check(a.project, {rel: str(staged)}, a.name)
+            show(lines)
+            if not ok:
+                return 1
+            put(live, staged)
+            us.copy_file(live, a.base / rel)
+            us.copy_file(live, a.files / rel)
+        finally:
+            shutil.rmtree(scratch, ignore_errors=True)
+    journal(a.project, {"agent": a.name, "files": [{"path": rel, "how": "hot"}]})
+    (work_home(a.project) / "refresh.owed").write_text("")
+    rc, out = unity_cmd(a.project, ["script.methodreload", "reload", str(a.project / rel)])
+    sys.stdout.write(out)
+    say("applied to the running game; the full compile happens when Play mode ends" if rc == 0 else
+        "the file is in the project but the running game did not take it")
+    return rc
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="ulive", description=__doc__.split("\n\n")[0])
+    ap.add_argument("--project", help="Unity project (default: the one containing the current folder)")
+    sub = ap.add_subparsers(dest="cmd")
+
+    def add(name, fn, help, agent=True):
+        p = sub.add_parser(name, help=help)
+        p.set_defaults(fn=fn)
+        if agent:
+            p.add_argument("agent", nargs="?", help="agent name (or set ULIVE_AGENT)")
+        return p
+
+    p = add("join", cmd_join, "start (or resume) an agent")
+    p.add_argument("--note", help="one line on what the agent is doing, shown to the person")
+    p = add("edit", cmd_edit, "take files to change; prints where to edit each one")
+    p.add_argument("paths", nargs="+")
+    p.add_argument("--offline", action="store_true", help="allow scene and prefab files (no Editor open)")
+    p = add("rm", cmd_rm, "delete project files when the agent lands")
+    p.add_argument("paths", nargs="+")
+    p = add("mv", cmd_mv, "move or rename a file, keeping its GUID")
+    p.add_argument("src")
+    p.add_argument("dst")
+    p = add("diff", cmd_diff, "what the agent would land")
+    p.add_argument("-p", "--patch", action="store_true")
+    add("check", cmd_check, "compile the project with the agent's changes, without an Editor")
+    p = add("land", cmd_land, "merge the agent's changes into the project")
+    p.add_argument("--wait", action="store_true", help="return once it has landed and the Editor has reloaded")
+    p.add_argument("--wait-timeout", type=float, default=3600, help="seconds to wait in the queue (default 3600)")
+    p.add_argument("--keep", action="store_true", help="keep the agent for more work")
+    p.add_argument("--now", action="store_true", help="land even while landings are held or the game is playing")
+    p.add_argument("--no-verify", action="store_true", help="skip the compile check")
+    add("sync", cmd_sync, "pull the project's newer versions into the agent's files")
+    p = add("hot", cmd_hot, "apply a [MethodReload] method edit to the running game")
+    p.add_argument("path")
+    p.add_argument("--force", action="store_true")
+    p = add("lease", cmd_lease, "reserve scenes, prefabs or objects (Assets/A.unity#/Enemies)")
+    p.add_argument("resources", nargs="*")
+    p.add_argument("--release", action="store_true")
+    p = add("do", cmd_do, "run a command in the live Editor")
+    p.add_argument("--retry", type=float, default=90)
+    p.add_argument("--allow", action="store_true", help="run a command that is normally refused for agents")
+    p.add_argument("--timeout", type=float, default=300)
+    p.add_argument("rest", nargs=argparse.REMAINDER)
+    p = add("drop", cmd_drop, "throw an agent's work away")
+    p.add_argument("--force", action="store_true")
+    p = add("ls", cmd_ls, "agents, their changes, leases and whether landing is held", agent=False)
+    p.add_argument("-v", "--verbose", action="store_true")
+    p.add_argument("--json", action="store_true")
+    p = add("log", cmd_log, "what landed, and from which agent", agent=False)
+    p.add_argument("-n", "--count", type=int, default=20)
+    p = add("hold", cmd_hold, "queue landings instead of writing them", agent=False)
+    p.add_argument("--by")
+    add("release", cmd_release, "stop holding and land everything queued as one batch", agent=False)
+    add("flush", cmd_flush, "land everything queued, if nothing holds it", agent=False)
+    p = add("gc", cmd_gc, "remove idle agents that have nothing unlanded", agent=False)
+    p.add_argument("--hours", type=float, default=stale_hours())
+    p.add_argument("--all", action="store_true", help="also remove idle agents with unlanded changes")
+
+    args = ap.parse_args(argv)
+    if not args.cmd:
+        ap.print_help()
+        return 0
+    try:
+        return args.fn(args) or 0
+    except Fail as e:
+        say("ulive: %s" % e)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,1458 @@
+#!/usr/bin/env python3
+"""uslot: isolated Unity project slots so many agents can work on one project at once.
+
+Each slot is a copy-on-write clone of the project, including its warm Library, so it
+costs seconds and almost no disk. A slot can be compiled without an Editor, driven by
+its own headless Editor from a bounded pool, and merged back with a three-way merge.
+
+Slots do not depend on version control. When the project is a Unity Version Control
+(Plastic SCM) workspace, the slot is also a real workspace of its own, on the same
+changeset, so `cm` works inside it.
+
+No engine change is needed. `exec` and `editor start` need the `com.unity.pipeline`
+package in the project; everything else needs no Unity package. Python 3.8+, standard
+library only.
+"""
+import argparse
+import concurrent.futures
+import contextlib
+import fcntl
+import filecmp
+import fnmatch
+import glob
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from pathlib import Path
+
+HOME = Path(os.environ.get("USLOT_HOME", str(Path.home() / ".uslot")))
+TRACKED = ["Assets", "Packages", "ProjectSettings"]  # slots made before root items were tracked
+CACHED = ["Library", "UserSettings"]
+# Root entries that are never part of a slot's tracked content.
+SKIP_ROOT = {"Temp", "Logs", "obj", "Obj", "MemoryCaptures", "Build", "Builds", "build", "builds",
+             ".DS_Store", ".git", ".plastic", ".idea", ".vs", ".vscode", ".utmp"}
+SKIP_ROOT_GLOBS = ("*.csproj", "*.sln", "*.user", "*.DotSettings")
+VCS_DIRS = {".git", ".plastic", ".svn", ".hg"}
+IGNORE_FILES = ("ignore.conf", ".p4ignore", ".gitignore")
+LIBRARY_SKIP = ["EditorInstance.json", "ProtocolInstance.json"]
+MARKER = os.path.join("Library", "uslot.json")  # inside Library so no version control sees it
+YAML_EXT = {".unity", ".prefab", ".asset", ".mat", ".anim", ".controller",
+            ".overrideController", ".physicMaterial", ".playable", ".mask", ".lighting"}
+IGNORED_NAMES = {".DS_Store", "Thumbs.db"}
+RELOAD_HINTS = ("No Pipeline instance found", "domain reload", "Domain reload",
+                "is reloading", "ECONNREFUSED", "Connection refused", "connection reset")
+
+
+class Fail(Exception):
+    pass
+
+
+def say(*a):
+    print(*a, file=sys.stderr)
+
+
+# ---------------------------------------------------------------- environment
+
+def find_project(start):
+    p = Path(start).resolve()
+    for d in [p] + list(p.parents):
+        if (d / "ProjectSettings" / "ProjectVersion.txt").is_file():
+            return d
+    return None
+
+
+def unity_version(project):
+    text = (project / "ProjectSettings" / "ProjectVersion.txt").read_text()
+    m = re.search(r"m_EditorVersion:\s*(\S+)", text)
+    if not m:
+        raise Fail("cannot read the Unity version from %s" % project)
+    return m.group(1)
+
+
+def editor_binary(version):
+    env = os.environ.get("USLOT_UNITY")
+    if env:
+        return Path(env)
+    cands = [
+        Path("/Applications/Unity/Hub/Editor") / version / "Unity.app/Contents/MacOS/Unity",
+        Path.home() / "Unity/Hub/Editor" / version / "Editor/Unity",
+        Path("/opt/unity/editors") / version / "Editor/Unity",
+    ]
+    for c in cands:
+        if c.exists():
+            return c
+    raise Fail("Unity %s not found; set USLOT_UNITY to the Editor binary" % version)
+
+
+def editor_root(binary):
+    """Folder that holds the Editor's bundled tools."""
+    b = Path(binary)
+    if "Unity.app" in b.parts:
+        i = b.parts.index("Unity.app")
+        return Path(*b.parts[: i + 1]) / "Contents"
+    return b.parent / "Data"
+
+
+def find_compiler(binary):
+    root = editor_root(binary)
+    csc = sorted(glob.glob(str(root / "**" / "Roslyn" / "bincore" / "csc.dll"), recursive=True))
+    if not csc:
+        csc = sorted(glob.glob(str(root / "**" / "csc.dll"), recursive=True))
+    if not csc:
+        raise Fail("no csc.dll under %s" % root)
+    csc = Path(csc[-1])
+    for d in csc.parents:
+        host = d / ("dotnet.exe" if os.name == "nt" else "dotnet")
+        if host.is_file():
+            return host, csc
+        if d == root:
+            break
+    hosts = sorted(glob.glob(str(root / "**" / "dotnet"), recursive=True))
+    hosts = [h for h in hosts if os.path.isfile(h) and os.access(h, os.X_OK)]
+    if not hosts:
+        raise Fail("no dotnet host under %s" % root)
+    return Path(hosts[0]), csc
+
+
+def yaml_merge_tool(binary):
+    root = editor_root(binary)
+    for rel in ("Helpers/UnityYAMLMerge", "Tools/UnityYAMLMerge", "Resources/UnityYAMLMerge"):
+        if (root / rel).is_file():
+            return root / rel
+    return None
+
+
+def total_ram_gb():
+    try:
+        if sys.platform == "darwin":
+            return int(subprocess.check_output(["sysctl", "-n", "hw.memsize"])) / 2 ** 30
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith("MemTotal"):
+                return int(line.split()[1]) / 2 ** 20
+    except Exception:
+        pass
+    return 16.0
+
+
+def max_editors():
+    env = os.environ.get("USLOT_MAX_EDITORS")
+    if env:
+        return max(1, int(env))
+    # Unity's Editor terms (section 2.8) allow three concurrent Editors per seat on one
+    # computer, so the default leaves one for the person's own Editor. A headless Editor
+    # idles near 1.3 GB and grows in Play mode, so small machines get fewer.
+    return max(1, min(2, int(total_ram_gb() // 6)))
+
+
+def idle_secs():
+    return float(os.environ.get("USLOT_IDLE_SECS", "45"))
+
+
+def clone_tree(src, dst):
+    """Copy a directory, sharing blocks with the source when the filesystem can."""
+    src, dst = str(src), str(dst)
+    if sys.platform == "darwin":
+        cmd = ["cp", "-cRp", src, dst]
+    else:
+        cmd = ["cp", "-a", "--reflink=auto", src, dst]
+    r = subprocess.run(cmd, stderr=subprocess.PIPE, text=True)
+    if r.returncode != 0:
+        # Files that vanish mid-copy (a live Editor's temp files) are not fatal.
+        real = [l for l in r.stderr.splitlines() if "No such file or directory" not in l]
+        if real:
+            raise Fail("clone failed: " + "; ".join(real[:3]))
+
+
+def copy_file(src, dst):
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.exists() or dst.is_symlink():
+        dst.unlink()
+    if sys.platform == "darwin":
+        if subprocess.run(["cp", "-cp", str(src), str(dst)], stderr=subprocess.DEVNULL).returncode == 0:
+            return
+    shutil.copy2(str(src), str(dst))
+
+
+@contextlib.contextmanager
+def locked(path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a+") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
+
+
+def read_json(path, default=None):
+    try:
+        return json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return default
+
+
+def write_json(path, data):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n")
+    os.replace(tmp, path)
+
+
+# ---------------------------------------------------------------- version control
+
+def detect_vcs(project):
+    """Which version control owns this folder: plastic, perforce, git or none."""
+    project = Path(project)
+    if (project / ".plastic").is_dir():
+        return "plastic"
+    cfg = os.environ.get("P4CONFIG") or ".p4config"
+    for d in [project] + list(project.parents):
+        if (d / cfg).is_file():
+            return "perforce"
+    if (project / ".p4ignore").is_file():
+        return "perforce"
+    if (project / ".git").exists():
+        return "git"
+    return "none"
+
+
+def root_ignore_rules(project):
+    """Ignore patterns that can match an entry at the project root."""
+    rules = []
+    for name in IGNORE_FILES:
+        with contextlib.suppress(OSError):
+            for line in (Path(project) / name).read_text(errors="replace").splitlines():
+                line = line.strip()
+                if not line or line[0] in "#!^":
+                    continue
+                line = line.rstrip("/")
+                if line.startswith("/"):
+                    line = line[1:]
+                if line and "/" not in line:
+                    rules.append(line)
+    return rules
+
+
+def tracked_roots(project):
+    """Root entries that hold authored content: everything except caches, build output and ignored names."""
+    rules = root_ignore_rules(project)
+    out = []
+    for name in sorted(os.listdir(project)):
+        if name in CACHED or name in SKIP_ROOT:
+            continue
+        if any(fnmatch.fnmatch(name, g) for g in SKIP_ROOT_GLOBS):
+            continue
+        if any(fnmatch.fnmatch(name, r) for r in rules):
+            continue
+        out.append(name)
+    return out
+
+
+def plastic_adopt_identity(origin, work, slot_name):
+    """Make the slot a Plastic workspace of its own, loaded at the origin's changeset.
+
+    The workspace tree (what is loaded, and its timestamps) is cloned with the files, so
+    nothing is downloaded and `cm status` in the slot starts out equal to the origin's.
+    A new name and id keep its locks and check-ins apart from the origin workspace.
+    It is not added to the client's workspace list; cm finds it from the folder.
+    """
+    clone_tree(origin / ".plastic", work / ".plastic")
+    ident = work / ".plastic" / "plastic.workspace"
+    lines = ident.read_text().splitlines() if ident.is_file() else []
+    kind = lines[2] if len(lines) > 2 else "Standard"
+    ident.write_text("uslot-%s\n%s\n%s\n" % (slot_name, uuid.uuid4(), kind))
+
+
+def make_writable(path):
+    """Perforce leaves synced files read-only; a slot is a scratch copy, so open them up."""
+    path = Path(path)
+    if path.is_file():
+        os.chmod(path, path.stat().st_mode | 0o200)
+        return
+    for dirpath, dirnames, filenames in os.walk(path):
+        dirnames[:] = [d for d in dirnames if d not in VCS_DIRS]
+        for f in filenames:
+            fp = os.path.join(dirpath, f)
+            with contextlib.suppress(OSError):
+                mode = os.stat(fp).st_mode
+                if not mode & 0o200:
+                    os.chmod(fp, mode | 0o200)
+
+
+# ---------------------------------------------------------------- slots
+
+class Slot:
+    def __init__(self, home):
+        self.home = Path(home)
+        self.meta = read_json(self.home / "slot.json")
+        if not self.meta:
+            raise Fail("no slot at %s" % self.home)
+        self.name = self.meta["name"]
+        self.work = Path(self.meta["work"])
+        self.base = self.home / "base"
+        self.origin = Path(self.meta["origin"])
+        self.external = bool(self.meta.get("external"))
+        self.mounts = self.meta.get("mounts", {})
+        self.tracked = self.meta.get("tracked", TRACKED)
+        self.vcs = self.meta.get("vcs", "none")
+        self.pidfile = self.home / "editor.pid"
+        self.log = self.home / "editor.log"
+
+    def editor_pid(self):
+        try:
+            pid = int(self.pidfile.read_text())
+            os.kill(pid, 0)
+            return pid
+        except (OSError, ValueError):
+            return None
+
+    def touch(self):
+        (self.home / "last_used").write_text(str(time.time()))
+
+    def busy(self):
+        """True while a command from this slot is running in its Editor."""
+        try:
+            f = open(self.home / "busy.lock", "a+")
+        except OSError:
+            return False
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return True
+        finally:
+            f.close()
+        return False
+
+    def last_used(self):
+        try:
+            return float((self.home / "last_used").read_text())
+        except (OSError, ValueError):
+            return 0.0
+
+
+def project_key(origin):
+    origin = Path(origin).resolve()
+    return "%s-%s" % (origin.name, hashlib.sha1(str(origin).encode()).hexdigest()[:6])
+
+
+def project_home(origin):
+    return HOME / "projects" / project_key(origin)
+
+
+def all_slots():
+    out = []
+    for f in sorted(glob.glob(str(HOME / "projects" / "*" / "slots" / "*" / "slot.json"))):
+        try:
+            out.append(Slot(Path(f).parent))
+        except Fail:
+            pass
+    return out
+
+
+def resolve_slot(args):
+    """Find the slot from --slot, USLOT_SLOT, or the current directory."""
+    name = getattr(args, "slot", None) or os.environ.get("USLOT_SLOT")
+    cwd = Path.cwd().resolve()
+    for d in [cwd] + list(cwd.parents):
+        m = read_json(d / MARKER)
+        if m and not name:
+            return Slot(m["home"])
+    if not name:
+        raise Fail("no slot given: pass --slot NAME, set USLOT_SLOT, or run inside a slot")
+    origin = resolve_origin(args, required=False)
+    matches = [s for s in all_slots() if s.name == name and (origin is None or s.origin == origin)]
+    if not matches:
+        raise Fail("no slot named %r" % name)
+    if len(matches) > 1:
+        raise Fail("slot name %r exists in several projects; pass --project" % name)
+    return matches[0]
+
+
+def resolve_origin(args, required=True):
+    p = getattr(args, "project", None) or os.environ.get("USLOT_PROJECT")
+    found = find_project(p) if p else find_project(Path.cwd())
+    if found:
+        m = read_json(found / MARKER)
+        if m:  # inside a slot: the origin is the slot's origin
+            return Path(m["origin"])
+        return found
+    if required:
+        raise Fail("no Unity project here; pass --project PATH")
+    return None
+
+
+def cmd_new(args):
+    origin = resolve_origin(args)
+    home = project_home(origin) / "slots" / args.name
+    if home.exists():
+        raise Fail("slot %r already exists (%s)" % (args.name, home))
+    work = home / "work"
+    t0 = time.time()
+    work.mkdir(parents=True)
+    (home / "base").mkdir()
+    vcs = detect_vcs(origin)
+    tracked = tracked_roots(origin)
+    for d in tracked:
+        clone_tree(origin / d, work / d)
+        if vcs == "perforce":
+            make_writable(work / d)
+        # The baseline comes from the slot's own copy, not from the origin a second time:
+        # if the origin changed in between, the slot would later undo that change.
+        clone_tree(work / d, home / "base" / d)
+    if vcs == "plastic":
+        plastic_adopt_identity(origin, work, args.name)
+    for d in CACHED:
+        if (origin / d).is_dir() and not args.no_library:
+            clone_tree(origin / d, work / d)
+    for n in LIBRARY_SKIP:
+        with contextlib.suppress(OSError):
+            (work / "Library" / n).unlink()
+    mounts = {}
+    for spec in args.mount or []:
+        src, _, rel = spec.partition(":")
+        src = Path(src).resolve()
+        if not rel or not src.is_dir():
+            raise Fail("--mount wants DIR:PROJECT_RELATIVE_PATH, got %r" % spec)
+        target = work / rel
+        if target.exists() or target.is_symlink():
+            shutil.rmtree(target) if target.is_dir() and not target.is_symlink() else target.unlink()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.symlink_to(src, target_is_directory=True)
+        mounts[rel] = str(src)
+        seeded = seed_metas(origin / rel, src)
+        if seeded:
+            say("copied %d .meta file(s) from the origin into %s so asset GUIDs match" % (seeded, src))
+    meta = {"name": args.name, "origin": str(origin), "work": str(work), "mounts": mounts,
+            "created": time.time(), "unity": unity_version(origin), "tracked": tracked, "vcs": vcs}
+    write_json(home / "slot.json", meta)
+    write_json(work / MARKER, {"home": str(home), "origin": str(origin), "name": args.name})
+    say("slot %s ready in %.1fs" % (args.name, time.time() - t0))
+    if vcs == "plastic":
+        say("it is a Plastic workspace of its own (uslot-%s) on the origin's changeset; `cm status` works in it"
+            % args.name)
+    elif vcs == "perforce":
+        say("Perforce: the slot is a plain writable copy with no client spec; submit writes into your "
+            "workspace and lists the files to reconcile")
+    print(work)
+
+
+def seed_metas(origin_dir, mounted):
+    """Copy .meta files a mounted folder lacks (repos that ignore them) from the origin.
+
+    Without them the slot's Editor would mint new GUIDs and break every reference to
+    those scripts and assets.
+    """
+    origin_dir, mounted = Path(origin_dir), Path(mounted)
+    n = 0
+    if not origin_dir.is_dir():
+        return 0
+    for dirpath, dirnames, filenames in os.walk(origin_dir):
+        rel_dir = os.path.relpath(dirpath, origin_dir)
+        for f in filenames:
+            if not f.endswith(".meta"):
+                continue
+            dst = mounted / rel_dir / f
+            asset = mounted / rel_dir / f[:-5]
+            if not dst.exists() and asset.exists():
+                shutil.copy2(os.path.join(dirpath, f), str(dst))
+                n += 1
+    return n
+
+
+def cmd_adopt(args):
+    """Register an existing checkout (a git worktree) as a slot and give it a warm Library."""
+    work = find_project(args.path)
+    if not work:
+        raise Fail("%s is not a Unity project" % args.path)
+    origin = resolve_origin(args)
+    if work == origin:
+        raise Fail("that is the origin project itself")
+    name = args.name or work.name
+    home = project_home(origin) / "slots" / name
+    if home.exists():
+        raise Fail("slot %r already exists" % name)
+    t0 = time.time()
+    for d in CACHED:
+        if (origin / d).is_dir() and not (work / d).exists():
+            clone_tree(origin / d, work / d)
+    for n in LIBRARY_SKIP:
+        with contextlib.suppress(OSError):
+            (work / "Library" / n).unlink()
+    home.mkdir(parents=True)
+    write_json(home / "slot.json", {"name": name, "origin": str(origin), "work": str(work),
+                                    "external": True, "mounts": {}, "created": time.time(),
+                                    "unity": unity_version(work)})
+    write_json(work / MARKER, {"home": str(home), "origin": str(origin), "name": name})
+    say("adopted %s as slot %s in %.1fs (Library cloned from %s)" % (work, name, time.time() - t0, origin))
+    print(work)
+
+
+def cmd_rm(args):
+    slot = resolve_slot(args)
+    if not slot.external and not args.force:
+        ch = changes(slot.work, slot.base, slot.mounts, slot.tracked)
+        if ch:
+            raise Fail("slot %s has %d unsubmitted change(s); submit them or pass --force"
+                       % (slot.name, len(ch)))
+    stop_editor(slot)
+    release_claims(slot)
+    if slot.vcs == "plastic" and not slot.external and shutil.which("cm"):
+        # cm adds a workspace to the client's list the first time it runs inside one; take it out again.
+        with contextlib.suppress(Exception):
+            subprocess.run(["cm", "workspace", "delete", str(slot.work), "--keepmetadata"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+    if slot.external:
+        with contextlib.suppress(OSError):
+            (slot.work / MARKER).unlink()
+    shutil.rmtree(slot.home, ignore_errors=True)
+    say("removed slot %s" % slot.name)
+
+
+def cmd_ls(args):
+    rows = []
+    for s in all_slots():
+        pid = s.editor_pid()
+        n = "-" if s.external else str(len(changes(s.work, s.base, s.mounts)))
+        rows.append((s.name, s.origin.name, "editor %d" % pid if pid else "no editor", n, str(s.work)))
+    if getattr(args, "json", False):
+        print(json.dumps([dict(zip(("slot", "project", "editor", "changes", "path"), r)) for r in rows], indent=2))
+        return
+    if not rows:
+        say("no slots")
+        return
+    w = [max(len(r[i]) for r in rows + [("slot", "project", "editor", "changes", "path")]) for i in range(5)]
+    for r in [("slot", "project", "editor", "changes", "path")] + rows:
+        print("  ".join(r[i].ljust(w[i]) for i in range(5)).rstrip())
+
+
+def cmd_path(args):
+    print(resolve_slot(args).work)
+
+
+def cmd_env(args):
+    s = resolve_slot(args)
+    print("export UNITY_PROJECT_PATH=%s" % shquote(str(s.work)))
+    print("export USLOT_SLOT=%s" % shquote(s.name))
+    print("export USLOT_PROJECT=%s" % shquote(str(s.origin)))
+
+
+def shquote(s):
+    return "'" + s.replace("'", "'\\''") + "'"
+
+
+# ---------------------------------------------------------------- diff / merge
+
+def listing(root, mounts, tracked=None):
+    root = Path(root)
+    out = set()
+    skip = {str(Path(m)) for m in mounts}
+    for top in (tracked or TRACKED):
+        base = root / top
+        if base.is_file():
+            if top not in IGNORED_NAMES:
+                out.add(top)
+            continue
+        if not base.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(base):
+            rel_dir = os.path.relpath(dirpath, root)
+            keep = []
+            for d in dirnames:
+                rel = os.path.normpath(os.path.join(rel_dir, d))
+                if rel in skip or d in VCS_DIRS or os.path.islink(os.path.join(dirpath, d)):
+                    continue
+                keep.append(d)
+            dirnames[:] = keep
+            for f in filenames:
+                if f in IGNORED_NAMES:
+                    continue
+                out.add(os.path.normpath(os.path.join(rel_dir, f)))
+    return out
+
+
+def same(a, b):
+    a, b = Path(a), Path(b)
+    if not (a.is_file() and b.is_file()):
+        return False
+    sa, sb = a.stat(), b.stat()
+    if sa.st_size != sb.st_size:
+        return False
+    if sa.st_mtime_ns == sb.st_mtime_ns:
+        return True
+    return filecmp.cmp(str(a), str(b), shallow=False)
+
+
+def changes(src, base, mounts, tracked=None):
+    """Changes that turn base into src: {relative path: 'A' | 'M' | 'D'}."""
+    s, b = listing(src, mounts, tracked), listing(base, mounts, tracked)
+    out = {}
+    for rel in s - b:
+        out[rel] = "A"
+    for rel in b - s:
+        out[rel] = "D"
+    for rel in s & b:
+        if not same(Path(src) / rel, Path(base) / rel):
+            out[rel] = "M"
+    return out
+
+
+def is_text(*paths):
+    for p in paths:
+        try:
+            with open(p, "rb") as f:
+                if b"\0" in f.read(8192):
+                    return False
+        except OSError:
+            return False
+    return True
+
+
+def merge3(target, base, source, binary, out, markers=False):
+    """Merge source's changes since base into target, writing the result to out.
+
+    Returns "clean", "markers" (text with conflict markers, only when asked for) or None.
+    """
+    ext = Path(target).suffix
+    tool = yaml_merge_tool(binary) if binary else None
+    if ext in YAML_EXT and tool:
+        r = subprocess.run([str(tool), "merge", "-p", str(base), str(source), str(target), str(out)],
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        return "clean" if r.returncode == 0 and Path(out).is_file() else None
+    if not is_text(target, base, source):
+        return None
+    if shutil.which("diff3"):
+        r = subprocess.run(["diff3", "-m", "-L", "slot", "-L", "base", "-L", "origin",
+                            str(target), str(base), str(source)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        clean, conflicted = r.returncode == 0, r.returncode == 1
+    elif shutil.which("git"):
+        r = subprocess.run(["git", "merge-file", "-p", "-L", "slot", "-L", "base", "-L", "origin",
+                            str(target), str(base), str(source)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        clean, conflicted = r.returncode == 0, 0 < r.returncode < 127
+    else:
+        return None
+    if clean:
+        Path(out).write_bytes(r.stdout)
+        return "clean"
+    if markers and conflicted:
+        Path(out).write_bytes(r.stdout)
+        return "markers"
+    return None
+
+
+def plan_apply(target, source, base, mounts, binary, scratch, markers=False, tracked=None):
+    """Plan how source's changes since base land on target. Nothing is written to target."""
+    target, source, base = Path(target), Path(source), Path(base)
+    plan = []
+    for rel, kind in sorted(changes(source, base, mounts, tracked).items()):
+        t, s, b = target / rel, source / rel, base / rel
+        if kind == "A":
+            if not t.exists():
+                plan.append((rel, "copy", None))
+            elif same(t, s):
+                plan.append((rel, "same", None))
+            else:
+                plan.append((rel, "conflict", "added on both sides with different content"))
+        elif kind == "D":
+            if not t.exists():
+                plan.append((rel, "same", None))
+            elif same(t, b):
+                plan.append((rel, "delete", None))
+            else:
+                plan.append((rel, "conflict", "deleted here, changed on the other side"))
+        else:
+            if same(t, b):
+                plan.append((rel, "copy", None))
+            elif same(t, s):
+                plan.append((rel, "same", None))
+            elif not t.exists():
+                plan.append((rel, "conflict", "changed here, deleted on the other side"))
+            else:
+                out = Path(scratch) / (hashlib.sha1(rel.encode()).hexdigest() + Path(rel).suffix)
+                how = merge3(t, b, s, binary, out, markers)
+                if how == "clean":
+                    plan.append((rel, "merge", str(out)))
+                elif how == "markers":
+                    plan.append((rel, "markers", str(out)))
+                elif Path(rel).suffix in YAML_EXT:
+                    plan.append((rel, "conflict", "changed on both sides and Unity's YAML merge could not combine "
+                                                  "them; claim scenes and prefabs before editing so only one slot does"))
+                else:
+                    plan.append((rel, "conflict", "changed on both sides; automatic merge failed"))
+    return plan
+
+
+def prune_empty(path, stop):
+    p = Path(path).parent
+    while p != Path(stop) and p.is_dir() and not any(p.iterdir()):
+        p.rmdir()
+        p = p.parent
+
+
+def set_file(dst, src):
+    """Make dst match src, including absence."""
+    dst, src = Path(dst), Path(src)
+    if src.is_file():
+        copy_file(src, dst)
+    elif dst.exists():
+        dst.unlink()
+
+
+MARKERS = (b"<<<<<<< slot", b">>>>>>> origin")
+
+
+def has_markers(path):
+    try:
+        data = Path(path).read_bytes()
+    except OSError:
+        return False
+    return any(m in data for m in MARKERS)
+
+
+def unresolved(slot):
+    """Paths where a sync wrote conflict markers that are still there. Forgets the fixed ones."""
+    marked = slot.meta.get("marked", [])
+    still = [rel for rel in marked if has_markers(slot.work / rel)]
+    if still != marked:
+        slot.meta["marked"] = still
+        write_json(slot.home / "slot.json", slot.meta)
+    return still
+
+
+def apply_lock(slot):
+    return locked(project_home(slot.origin) / "apply.lock")
+
+
+def run_apply(slot, direction, dry, partial=False):
+    """Carry changes between the slot and the origin. The caller holds apply_lock."""
+    binary = None
+    with contextlib.suppress(Fail):
+        binary = editor_binary(slot.meta.get("unity") or unity_version(slot.origin))
+    sync = direction == "sync"
+    target, source = (slot.work, slot.origin) if sync else (slot.origin, slot.work)
+    with tempfile.TemporaryDirectory() as scratch:
+        plan = plan_apply(target, source, slot.base, slot.mounts, binary, scratch, markers=sync,
+                          tracked=slot.tracked)
+        conflicts = [p for p in plan if p[1] == "conflict"]
+        marked = [p for p in plan if p[1] == "markers"]
+        for rel, action, note in plan:
+            if action != "same" or dry:
+                print("%-8s %s%s" % (action, rel, "  (%s)" % note if action == "conflict" else ""))
+        sys.stdout.flush()
+        if not plan:
+            say("nothing to %s" % direction)
+            return 0
+        if dry:
+            return 2 if conflicts or marked else 0
+        if conflicts and not (partial or sync):
+            say("%d conflict(s); nothing was written." % len(conflicts))
+            return 2
+        for rel, action, extra in plan:
+            t = target / rel
+            if action == "copy":
+                copy_file(source / rel, t)
+            elif action == "delete":
+                t.unlink()
+                prune_empty(t, target)
+            elif action in ("merge", "markers"):
+                copy_file(Path(extra), t)
+            if action == "conflict":
+                continue
+            if sync and t.is_file():
+                # A fresh timestamp makes the next compile check and the slot's Editor notice the file.
+                os.utime(t, None)
+            if sync and action == "copy":
+                set_file(slot.base / rel, t)  # same content and timestamp as the slot's copy
+            else:
+                set_file(slot.base / rel, slot.origin / rel)
+        if marked:
+            slot.meta["marked"] = sorted(set(slot.meta.get("marked", [])) | {p[0] for p in marked})
+            write_json(slot.home / "slot.json", slot.meta)
+        written = [p[0] for p in plan if p[1] in ("copy", "delete", "merge")]
+        done = len(written)
+        say("%s: %d file(s) written, %d conflict(s)" % (direction, done, len(conflicts) + len(marked)))
+        if not sync and written:
+            record_submit(slot, written)
+        if marked:
+            say("conflict markers (<<<<<<< slot / >>>>>>> origin) were written into %d file(s); edit them, "
+                "then submit" % len(marked))
+        if conflicts and sync:
+            say("%d file(s) cannot be merged as text; choose a side with `uslot resolve PATH --mine|--theirs`"
+                % len(conflicts))
+        return 2 if conflicts or marked else 0
+
+
+def cmd_resolve(args):
+    """Settle a conflict by taking one side whole."""
+    slot = resolve_slot(args)
+    require_owned(slot, "resolve")
+    for rel in args.paths:
+        rel = os.path.normpath(rel)
+        if args.theirs:
+            set_file(slot.work / rel, slot.origin / rel)
+            if (slot.work / rel).is_file():
+                os.utime(slot.work / rel, None)
+        set_file(slot.base / rel, slot.origin / rel)
+        say("%s: kept %s" % (rel, "the origin's version" if args.theirs else "the slot's version"))
+    return 0
+
+
+def journal(origin):
+    return project_home(origin) / "submitted.jsonl"
+
+
+def record_submit(slot, written):
+    """Remember which paths each slot delivered, so its work can be checked in on its own."""
+    with open(journal(slot.origin), "a") as f:
+        f.write(json.dumps({"slot": slot.name, "time": time.time(), "paths": written}) + "\n")
+    vcs = detect_vcs(slot.origin)
+    if vcs == "plastic":
+        say("these are now pending changes in your Plastic workspace; `uslot log -s %s --paths` lists "
+            "them so you can check in this slot's work by itself" % slot.name)
+    elif vcs == "perforce":
+        say("your Perforce workspace does not know about these edits yet; reconcile the paths from "
+            "`uslot log -s %s --paths` into a changelist" % slot.name)
+
+
+def cmd_log(args):
+    origin = resolve_origin(args)
+    name = getattr(args, "slot", None) or os.environ.get("USLOT_SLOT")
+    rows = []
+    with contextlib.suppress(OSError):
+        for line in journal(origin).read_text().splitlines():
+            with contextlib.suppress(ValueError):
+                r = json.loads(line)
+                if not name or r["slot"] == name:
+                    rows.append(r)
+    if args.paths:
+        for path in sorted({p for r in rows for p in r["paths"]}):
+            print(path)
+        return 0
+    for r in rows:
+        print("%s  %s  %d file(s)" % (time.strftime("%Y-%m-%d %H:%M", time.localtime(r["time"])),
+                                      r["slot"], len(r["paths"])))
+        for path in r["paths"]:
+            print("    " + path)
+    return 0
+
+
+def ensure_metas(slot):
+    """Give new assets a .meta so the slot and the origin agree on their GUIDs."""
+    made = 0
+    for rel, kind in changes(slot.work, slot.base, slot.mounts, slot.tracked).items():
+        if kind != "A" or rel.endswith(".meta") or not rel.startswith("Assets" + os.sep):
+            continue
+        parts = Path(rel).parts
+        if any(p.startswith(".") or p.endswith("~") for p in parts):
+            continue
+        for depth in range(2, len(parts) + 1):
+            item = slot.work.joinpath(*parts[:depth])
+            meta = Path(str(item) + ".meta")
+            if meta.exists() or (slot.origin.joinpath(*parts[:depth]).exists() and depth < len(parts)):
+                continue
+            body = "fileFormatVersion: 2\nguid: %s\n" % uuid.uuid4().hex
+            if item.is_dir():
+                body += "folderAsset: yes\nDefaultImporter:\n  externalObjects: {}\n  userData: \n" \
+                        "  assetBundleName: \n  assetBundleVariant: \n"
+            meta.write_text(body)
+            made += 1
+    if made:
+        say("created %d .meta file(s) for new assets" % made)
+
+
+def require_owned(slot, what):
+    if slot.external:
+        raise Fail("slot %s is an adopted checkout; use its own version control to %s" % (slot.name, what))
+
+
+def cmd_diff(args):
+    slot = resolve_slot(args)
+    require_owned(slot, "diff")
+    ch = changes(slot.work, slot.base, slot.mounts, slot.tracked)
+    if args.patch:
+        for rel in sorted(ch):
+            a = slot.base / rel if ch[rel] != "A" else Path(os.devnull)
+            b = slot.work / rel if ch[rel] != "D" else Path(os.devnull)
+            r = subprocess.run(["diff", "-u", "--label", "a/" + rel, "--label", "b/" + rel, str(a), str(b)],
+                               stdout=subprocess.PIPE, text=True, errors="replace")
+            sys.stdout.write(r.stdout)
+        return 0
+    for rel in sorted(ch):
+        print("%s %s" % (ch[rel], rel))
+    return 0
+
+
+def cmd_submit(args):
+    slot = resolve_slot(args)
+    require_owned(slot, "submit")
+    held = foreign_claims(slot)
+    if held and not args.dry_run:
+        for rel, n in held:
+            say("%s is claimed by slot %s" % (rel, n))
+        say("submit refused: revert those files (uslot resolve PATH --theirs) or wait for the claim to be released")
+        return 3
+    still = unresolved(slot)
+    if still:
+        for rel in still:
+            say("%s still contains conflict markers" % rel)
+        say("submit refused: resolve the markers first")
+        return 2
+    with apply_lock(slot):
+        # Only a slot that already contains everything in the origin may submit, so what was
+        # compiled and tested in the slot is exactly what lands.
+        behind = changes(slot.origin, slot.base, slot.mounts, slot.tracked)
+        if behind:
+            say("submit refused: the origin has %d change(s) this slot has not seen (e.g. %s). "
+                "Run `uslot sync`, check the result, then submit again."
+                % (len(behind), sorted(behind)[0]))
+            return 4
+        if args.dry_run:
+            return run_apply(slot, "submit", True)
+        ensure_metas(slot)
+        if not args.no_verify:
+            check = argparse.Namespace(slot=slot.name, project=str(slot.origin), assembly=None, all=False,
+                                       warnings=False)
+            try:
+                if cmd_compile(check) != 0:
+                    say("submit refused: the slot does not compile (--no-verify skips this check)")
+                    return 1
+            except Fail as e:
+                say("compile check skipped: %s" % e)
+        return run_apply(slot, "submit", False)
+
+
+def cmd_sync(args):
+    slot = resolve_slot(args)
+    require_owned(slot, "sync")
+    with apply_lock(slot):
+        return run_apply(slot, "sync", args.dry_run)
+
+
+# ---------------------------------------------------------------- claims
+
+def claims_file(origin):
+    return project_home(origin) / "claims.json"
+
+
+def overlap(a, b):
+    a, b = a.rstrip("/"), b.rstrip("/")
+    return a == b or a.startswith(b + "/") or b.startswith(a + "/")
+
+
+def live_claims(origin):
+    data = read_json(claims_file(origin), {})
+    names = {s.name for s in all_slots() if s.origin == Path(origin)}
+    return {p: n for p, n in data.items() if n in names}
+
+
+def cmd_claim(args):
+    slot = resolve_slot(args)
+    with locked(project_home(slot.origin) / "claims.lock"):
+        data = live_claims(slot.origin)
+        if not args.paths:
+            for p, n in sorted(data.items()):
+                print("%s  %s" % (n, p))
+            return 0
+        paths = [os.path.normpath(p) for p in args.paths]
+        blocked = [(p, q, n) for p in paths for q, n in data.items() if n != slot.name and overlap(p, q)]
+        if blocked:
+            for p, q, n in blocked:
+                say("%s is claimed by slot %s (%s)" % (p, n, q))
+            return 3
+        for p in paths:
+            data[p] = slot.name
+        write_json(claims_file(slot.origin), data)
+        say("claimed: " + ", ".join(paths))
+    return 0
+
+
+def release_claims(slot):
+    with locked(project_home(slot.origin) / "claims.lock"):
+        data = read_json(claims_file(slot.origin), {})
+        kept = {p: n for p, n in data.items() if n != slot.name}
+        if kept != data:
+            write_json(claims_file(slot.origin), kept)
+
+
+def cmd_release(args):
+    slot = resolve_slot(args)
+    release_claims(slot)
+    say("released claims of %s" % slot.name)
+
+
+def foreign_claims(slot):
+    """Changed paths in this slot that another slot has claimed."""
+    data = live_claims(slot.origin)
+    return [(rel, n) for rel in sorted(changes(slot.work, slot.base, slot.mounts, slot.tracked))
+            for p, n in data.items() if n != slot.name and overlap(rel, p)]
+
+
+# ---------------------------------------------------------------- compile
+
+def rsp_arg(line):
+    line = line.strip()
+    return line[1:-1] if len(line) > 1 and line[0] == '"' and line[-1] == '"' else line
+
+
+def rsp_value(line):
+    v = line.split(":", 1)[1].strip()
+    return v[1:-1] if len(v) > 1 and v[0] == '"' and v[-1] == '"' else v
+
+
+def is_source(line):
+    a = rsp_arg(line)
+    return a.endswith(".cs") and not a.startswith(("-", "/"))
+
+
+def unity_ignores(rel):
+    parts = Path(rel).parts
+    if len(parts) > 1 and parts[0] == "Assets" and parts[1] in ("StreamingAssets", "WebGLTemplates"):
+        return True
+    return any(p.startswith(".") or p.endswith("~") or p == "cvs" for p in parts)
+
+
+def predefined_assembly(rel):
+    parts = Path(rel).parts
+    first = len(parts) > 1 and parts[1] in ("Plugins", "Standard Assets", "Pro Standard Assets")
+    editor = "Editor" in parts[1:-1]
+    if editor:
+        return "Assembly-CSharp-Editor-firstpass" if first else "Assembly-CSharp-Editor"
+    return "Assembly-CSharp-firstpass" if first else "Assembly-CSharp"
+
+
+def owning_assembly(work, rel, cache):
+    d = (work / rel).parent
+    while True:
+        key = str(d)
+        if key not in cache:
+            name = None
+            for f in sorted(d.glob("*.asmdef")):
+                name = (read_json(f) or {}).get("name")
+            if name is None:
+                for f in sorted(d.glob("*.asmref")):
+                    ref = (read_json(f) or {}).get("reference", "")
+                    name = None if ref.startswith("GUID:") else ref or None
+            cache[key] = name
+        if cache[key]:
+            return cache[key]
+        if d == work or d.parent == d:
+            return predefined_assembly(rel) if rel.startswith("Assets" + os.sep) else None
+        d = d.parent
+
+
+def cmd_compile(args):
+    slot = resolve_slot(args)
+    work = slot.work
+    dags = [d for d in glob.glob(str(work / "Library" / "Bee" / "artifacts" / "*E.dag")) if os.path.isdir(d)]
+    if not dags:
+        raise Fail("no compile data in %s/Library; open the project in an Editor once" % work)
+    dag = Path(max(dags, key=os.path.getmtime))
+    host, csc = find_compiler(editor_binary(slot.meta.get("unity") or unity_version(work)))
+
+    asm = {}  # name -> {"opts": [...], "sources": [...]}
+    for f in sorted(dag.glob("*.rsp")):
+        if f.name.endswith(".mvfrm.rsp"):
+            continue
+        lines = [l.rstrip("\n") for l in f.read_text().splitlines() if l.strip()]
+        sources = [rsp_arg(l) for l in lines if is_source(l)]
+        if not any(s.startswith(("Assets/", "Packages/")) for s in sources):
+            continue
+        asm[f.stem] = {"opts": [l for l in lines if not is_source(l)], "sources": sources}
+    if not asm:
+        raise Fail("no project assemblies found in %s" % dag)
+
+    known = {s for a in asm.values() for s in a["sources"]}
+    listed = {n: list(a["sources"]) for n, a in asm.items()}
+    # Files this slot added or changed; None when that is unknown (an adopted checkout).
+    touched = None if slot.external else set(changes(work, slot.base, slot.mounts, slot.tracked))
+    cache, notes, skipped = {}, [], {}
+    for top in ("Assets", "Packages"):
+        for dirpath, dirnames, filenames in os.walk(work / top, followlinks=True):
+            dirnames[:] = [d for d in dirnames if not (d.startswith(".") or d.endswith("~"))]
+            for fn in filenames:
+                if not fn.endswith(".cs"):
+                    continue
+                rel = os.path.relpath(os.path.join(dirpath, fn), work)
+                if rel in known or unity_ignores(rel):
+                    continue
+                owner = owning_assembly(work, rel, cache)
+                if owner in asm:
+                    asm[owner]["sources"].append(rel)  # added since the Editor last compiled
+                elif touched is None or rel in touched:
+                    skipped.setdefault(owner, []).append(rel)
+    for owner, files in sorted(skipped.items(), key=lambda kv: str(kv[0])):
+        notes.append("%d file(s) in assembly %s were not checked: it has no compile data (new, or excluded "
+                     "by its constraints), e.g. %s" % (len(files), owner, files[0]))
+    for a in asm.values():
+        a["sources"] = [s for s in a["sources"] if (work / s).is_file()]
+    if touched and any(r.endswith((".asmdef", ".asmref")) for r in touched):
+        notes.append("an assembly definition changed; references are stale until an Editor recompiles")
+
+    outdir = slot.home / "compile"
+    shutil.rmtree(outdir, ignore_errors=True)
+    outdir.mkdir(parents=True)
+    ref_of = {"%s/%s.ref.dll" % (os.path.relpath(dag, work), n): n for n in asm}
+    deps = {n: set() for n in asm}
+    for n, a in asm.items():
+        for l in a["opts"]:
+            if l.startswith(("-r:", "-reference:")) and rsp_value(l) in ref_of:
+                deps[n].add(ref_of[rsp_value(l)])
+    if args.assembly:
+        missing = [n for n in args.assembly if n not in asm]
+        if missing:
+            raise Fail("unknown assembly %s; known: %s" % (", ".join(missing), ", ".join(sorted(asm))))
+        want = set(args.assembly)
+        grew = True
+        while grew:  # also compile what the wanted assemblies depend on
+            more = set().union(*[deps[n] for n in want]) - want
+            grew = bool(more)
+            want |= more
+    elif args.all:
+        want = set(asm)
+    else:
+        # Only what changed since the Editor last compiled, plus everything that depends on it.
+        want = set()
+        for n, a in asm.items():
+            built = dag / (n + ".dll")
+            stamp = built.stat().st_mtime if built.is_file() else 0
+            if sorted(a["sources"]) != sorted(listed[n]) or \
+                    any((work / src).stat().st_mtime > stamp for src in a["sources"]):
+                want.add(n)
+        grew = True
+        while grew:
+            more = {n for n in asm if n not in want and deps[n] & want}
+            grew = bool(more)
+            want |= more
+        if not want:
+            for n in notes:
+                say("note: " + n)
+            say("ok: no script changed since the Editor last compiled")
+            return 0
+
+    def build(name):
+        a = asm[name]
+        if not a["sources"]:
+            return name, 0, ""
+        lines = []
+        for l in a["opts"]:
+            if l.startswith("-out:"):
+                l = '-out:"%s"' % (outdir / (name + ".dll"))
+            elif l.startswith("-refout:"):
+                l = '-refout:"%s"' % (outdir / (name + ".ref.dll"))
+            elif l.startswith(("-r:", "-reference:")) and rsp_value(l) in ref_of:
+                dep = outdir / (ref_of[rsp_value(l)] + ".ref.dll")
+                if dep.is_file():
+                    l = '-r:"%s"' % dep
+            lines.append(l)
+        lines += ['"%s"' % s for s in a["sources"]]
+        rsp = outdir / (name + ".rsp")
+        rsp.write_text("\n".join(lines) + "\n")
+        r = subprocess.run([str(host), str(csc), "@" + str(rsp)], cwd=str(work),
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+        return name, r.returncode, r.stdout
+
+    t0 = time.time()
+    done, failed, errors, warnings = set(), [], 0, 0
+    pending = set(want)
+    while pending:
+        level = [n for n in pending if not (deps[n] & pending)]
+        if not level:
+            raise Fail("assembly reference cycle among: " + ", ".join(sorted(pending)))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(level))) as ex:
+            for name, rc, out in ex.map(build, sorted(level)):
+                for line in out.splitlines():
+                    if re.search(r"\berror\b", line):
+                        errors += 1
+                        print(line)
+                    elif re.search(r"\bwarning\b", line):
+                        warnings += 1
+                        if args.warnings:
+                            print(line)
+                if rc != 0:
+                    failed.append(name)
+                done.add(name)
+        pending -= set(level)
+    for n in notes:
+        say("note: " + n)
+    say("%s: %s compiled, %d error(s), %d warning(s) in %.1fs, no Editor used"
+        % ("FAILED" if failed else "ok", ", ".join(sorted(done)), errors, warnings, time.time() - t0))
+    return 1 if failed else 0
+
+
+# ---------------------------------------------------------------- editors
+
+def unity_cli():
+    cli = os.environ.get("USLOT_UNITY_CLI") or shutil.which("unity") or str(Path.home() / ".unity/bin/unity")
+    if not os.path.exists(cli):
+        raise Fail("the `unity` CLI is not installed; `uslot exec` needs it (compile, diff and submit do not)")
+    return cli
+
+
+def cli_env(slot):
+    env = dict(os.environ)
+    env["UNITY_PROJECT_PATH"] = str(slot.work)
+    return env
+
+
+def editor_ready(slot):
+    r = subprocess.run([unity_cli(), "--no-banner", "command", "editor", "status", "--project-path", str(slot.work)],
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=cli_env(slot), timeout=90)
+    return r.returncode == 0 and re.search(r"status:\s*ready", r.stdout) is not None
+
+
+def running_editors():
+    return [s for s in all_slots() if s.editor_pid()]
+
+
+def stop_editor(slot, wait=20, save=False):
+    """Quit the slot's Editor. save=True writes dirty scenes into the slot first."""
+    pid = slot.editor_pid()
+    if not pid:
+        return False
+    for how in (["--save"] if save else []) + ["--discard"]:
+        with contextlib.suppress(Exception):
+            r = subprocess.run([unity_cli(), "--no-banner", "command", "editor", "quit", how,
+                                "--project-path", str(slot.work)], stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, env=cli_env(slot), timeout=30)
+            if r.returncode == 0:
+                break
+    end = time.time() + wait
+    while time.time() < end and slot.editor_pid():
+        time.sleep(0.5)
+    if slot.editor_pid():
+        with contextlib.suppress(OSError):
+            os.kill(pid, signal.SIGTERM)
+        time.sleep(2)
+        if slot.editor_pid():
+            with contextlib.suppress(OSError):
+                os.kill(pid, signal.SIGKILL)
+    with contextlib.suppress(OSError):
+        slot.pidfile.unlink()
+    return True
+
+
+def has_pipeline(work):
+    for f in ("Packages/manifest.json", "Packages/packages-lock.json"):
+        with contextlib.suppress(OSError):
+            if "com.unity.pipeline" in (work / f).read_text():
+                return True
+    return False
+
+
+def ensure_editor(slot, timeout=900, graphics=True):
+    if slot.editor_pid():
+        slot.touch()
+        return
+    if not has_pipeline(slot.work):
+        raise Fail("this project lacks the com.unity.pipeline package, which the headless Editor needs "
+                   "to take commands; compile, diff and submit still work")
+    binary = editor_binary(slot.meta.get("unity") or unity_version(slot.work))
+    waited = False
+    while True:
+        with locked(HOME / "pool.lock"):
+            live = running_editors()
+            cap = max_editors()
+            if len(live) < cap:
+                cmd = [str(binary), "-batchmode", "-projectPath", str(slot.work), "-logFile", str(slot.log)]
+                if not graphics:
+                    cmd.append("-nographics")
+                p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                     stdin=subprocess.DEVNULL, start_new_session=True)
+                slot.pidfile.write_text(str(p.pid))
+                slot.touch()
+                break
+            idle = sorted([s for s in live if not s.busy() and time.time() - s.last_used() > idle_secs()],
+                          key=lambda s: s.last_used())
+            if idle:
+                say("pool full (%d Editors); saving and stopping the idle Editor of slot %s" % (cap, idle[0].name))
+                stop_editor(idle[0], save=True)
+                continue
+        if not waited:
+            say("pool full (%d Editors in use); waiting for one to go idle" % cap)
+            waited = True
+        time.sleep(3)
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        if not slot.editor_pid():
+            raise Fail("the Editor exited during startup; see %s" % slot.log)
+        with contextlib.suppress(Exception):
+            if editor_ready(slot):
+                say("Editor for slot %s ready in %.0fs (pid %s)" % (slot.name, time.time() - t0, slot.editor_pid()))
+                return
+        time.sleep(2)
+    raise Fail("the Editor did not become ready in %ds; see %s" % (timeout, slot.log))
+
+
+def cmd_editor(args):
+    slot = resolve_slot(args)
+    if args.action == "start":
+        ensure_editor(slot, graphics=not args.nographics)
+    elif args.action == "stop":
+        say("stopped" if stop_editor(slot, save=not args.discard) else "no Editor was running")
+    else:
+        pid = slot.editor_pid()
+        print("running pid %d" % pid if pid else "stopped")
+    return 0
+
+
+def cmd_exec(args):
+    """Run a `unity` CLI command against the slot's Editor, riding out domain reloads."""
+    slot = resolve_slot(args)
+    rest = [a for a in args.rest if a != "--"] if args.rest[:1] == ["--"] else list(args.rest)
+    if not rest:
+        raise Fail("usage: uslot exec [--slot NAME] -- command editor status")
+    with open(slot.home / "busy.lock", "a+") as busy:
+        fcntl.flock(busy, fcntl.LOCK_SH)  # keeps the pool from reclaiming this Editor mid-command
+        ensure_editor(slot)
+        deadline = time.time() + args.retry
+        while True:
+            slot.touch()
+            r = subprocess.run([unity_cli(), "--no-banner"] + rest, env=cli_env(slot),
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace")
+            text = r.stdout + r.stderr
+            if r.returncode != 0 and any(h in text for h in RELOAD_HINTS) and time.time() < deadline:
+                if not slot.editor_pid():  # reclaimed by the pool between commands: start it again
+                    ensure_editor(slot)
+                time.sleep(1)
+                continue
+            sys.stdout.write(r.stdout)
+            sys.stderr.write(r.stderr)
+            slot.touch()
+            return r.returncode
+
+
+def cmd_doctor(args):
+    origin = resolve_origin(args, required=False)
+    print("home          %s" % HOME)
+    print("editor pool   up to %d headless Editor(s) at once on %.0f GB RAM (USLOT_MAX_EDITORS overrides; "
+          "Unity's terms allow 3 Editors per seat)" % (max_editors(), total_ram_gb()))
+    print("clone         %s" % ("APFS clonefile (cp -c)" if sys.platform == "darwin" else "reflink when supported (cp --reflink=auto)"))
+    if origin:
+        v = unity_version(origin)
+        print("project       %s (Unity %s)" % (origin, v))
+        vcs = detect_vcs(origin)
+        print("version ctl   %s" % {
+            "plastic": "Unity Version Control (Plastic): each slot is its own workspace on your changeset",
+            "perforce": "Perforce: slots are plain writable copies; no client spec is created",
+            "git": "git", "none": "none found"}[vcs])
+        print("tracked       %s" % ", ".join(tracked_roots(origin)))
+        try:
+            b = editor_binary(v)
+            host, csc = find_compiler(b)
+            print("editor        %s" % b)
+            print("compiler      %s" % csc)
+            print("yaml merge    %s" % (yaml_merge_tool(b) or "not found; scene and prefab merges will be conflicts"))
+        except Fail as e:
+            print("editor        MISSING: %s" % e)
+        print("pipeline pkg  %s" % ("yes" if has_pipeline(origin) else "no (uslot exec unavailable)"))
+        same_dev = os.stat(origin).st_dev == os.stat(HOME if HOME.exists() else HOME.parent).st_dev
+        print("same volume   %s" % ("yes" if same_dev else "NO: slots will be full copies; set USLOT_HOME on the project's volume"))
+    try:
+        print("unity cli     %s" % unity_cli())
+    except Fail as e:
+        print("unity cli     missing (%s)" % e)
+    return 0
+
+
+# ---------------------------------------------------------------- main
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="uslot", description=__doc__.split("\n\n")[0])
+    ap.add_argument("--project", help="origin Unity project (default: found from the current directory)")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    def slot_arg(p):
+        p.add_argument("--slot", "-s", help="slot name (default: USLOT_SLOT or the slot containing the current directory)")
+        return p
+
+    p = sub.add_parser("new", help="create a slot: a copy-on-write clone with a warm Library")
+    p.add_argument("name")
+    p.add_argument("--mount", action="append", metavar="DIR:REL",
+                   help="symlink an outside folder (such as a git worktree of a nested scripts repo) at REL in the slot")
+    p.add_argument("--no-library", action="store_true", help="do not clone Library (the first Editor start will import everything)")
+    p.set_defaults(fn=cmd_new)
+
+    p = sub.add_parser("adopt", help="turn an existing checkout (a git worktree) into a slot by cloning the origin's Library into it")
+    p.add_argument("path")
+    p.add_argument("--name")
+    p.set_defaults(fn=cmd_adopt)
+
+    p = slot_arg(sub.add_parser("rm", help="stop the slot's Editor and delete the slot"))
+    p.add_argument("--force", action="store_true")
+    p.set_defaults(fn=cmd_rm)
+
+    p = sub.add_parser("ls", help="list slots")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_ls)
+
+    slot_arg(sub.add_parser("path", help="print the slot's project folder")).set_defaults(fn=cmd_path)
+    slot_arg(sub.add_parser("env", help="print shell exports that point the unity CLI and unity mcp at the slot")).set_defaults(fn=cmd_env)
+
+    p = slot_arg(sub.add_parser("compile", help="compile the slot's scripts without an Editor"))
+    p.add_argument("--assembly", "-a", action="append", help="only this assembly and what it depends on")
+    p.add_argument("--all", action="store_true", help="every project assembly, not only what changed")
+    p.add_argument("--warnings", "-w", action="store_true", help="also print warnings")
+    p.set_defaults(fn=cmd_compile)
+
+    p = slot_arg(sub.add_parser("editor", help="start, stop or check the slot's headless Editor"))
+    p.add_argument("action", choices=["start", "stop", "status"])
+    p.add_argument("--nographics", action="store_true", help="no GPU: saves memory, but captures will not render")
+    p.add_argument("--discard", action="store_true", help="on stop, drop unsaved scene changes instead of saving them")
+    p.set_defaults(fn=cmd_editor)
+
+    p = slot_arg(sub.add_parser("exec", help="run a unity CLI command in the slot's Editor (started on demand)"))
+    p.add_argument("--retry", type=int, default=90, help="seconds to keep retrying through a domain reload")
+    p.add_argument("rest", nargs=argparse.REMAINDER)
+    p.set_defaults(fn=cmd_exec)
+
+    p = slot_arg(sub.add_parser("diff", help="list what the slot changed"))
+    p.add_argument("--patch", "-p", action="store_true", help="print a unified diff")
+    p.set_defaults(fn=cmd_diff)
+
+    for name, fn, text in (("submit", cmd_submit, "compile-check the slot, then write its changes into the origin project"),
+                           ("sync", cmd_sync, "merge the origin's newer changes into the slot")):
+        p = slot_arg(sub.add_parser(name, help=text))
+        p.add_argument("--dry-run", "-n", action="store_true")
+        if name == "submit":
+            p.add_argument("--no-verify", action="store_true", help="skip the compile check before merging")
+        p.set_defaults(fn=fn)
+
+    p = slot_arg(sub.add_parser("resolve", help="settle a conflict by keeping one side of a file"))
+    p.add_argument("paths", nargs="+")
+    g = p.add_mutually_exclusive_group(required=True)
+    g.add_argument("--mine", action="store_true", help="keep the slot's version")
+    g.add_argument("--theirs", action="store_true", help="take the origin's version")
+    p.set_defaults(fn=cmd_resolve)
+
+    p = slot_arg(sub.add_parser("claim", help="reserve paths (scenes, prefabs) so other slots stay off them; no paths lists claims"))
+    p.add_argument("paths", nargs="*")
+    p.set_defaults(fn=cmd_claim)
+    slot_arg(sub.add_parser("release", help="drop the slot's claims")).set_defaults(fn=cmd_release)
+
+    p = sub.add_parser("log", help="what each slot delivered into the main project")
+    p.add_argument("--slot", "-s", help="only this slot")
+    p.add_argument("--paths", action="store_true", help="print just the paths, one per line")
+    p.set_defaults(fn=cmd_log)
+
+    sub.add_parser("doctor", help="show what uslot detected on this machine").set_defaults(fn=cmd_doctor)
+
+    args = ap.parse_args(argv)
+    try:
+        return args.fn(args) or 0
+    except Fail as e:
+        say("uslot: %s" % e)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())
