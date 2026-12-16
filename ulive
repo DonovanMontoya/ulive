@@ -362,12 +362,7 @@ def affected(plan, view):
             unknown.append((rel, owner))
     if want:
         want |= plan["stale"]
-    grew = True
-    while grew:
-        more = {n for n in asm if n not in want and deps[n] & want}
-        grew = bool(more)
-        want |= more
-    return want, unknown
+    return us.dependents(asm, deps, want), unknown
 
 
 def run_compile(plan, want, view, outdir, compiler):
@@ -387,20 +382,7 @@ def run_compile(plan, want, view, outdir, compiler):
                 sources.append(s)
         if not sources:
             return ""
-        lines = []
-        for l in a["opts"]:
-            if l.startswith("-out:"):
-                l = '-out:"%s"' % (outdir / (name + ".dll"))
-            elif l.startswith("-refout:"):
-                l = '-refout:"%s"' % (outdir / (name + ".ref.dll"))
-            elif l.startswith(("-r:", "-reference:")) and us.rsp_value(l) in ref_of:
-                dep = outdir / (ref_of[us.rsp_value(l)] + ".ref.dll")
-                if dep.is_file():
-                    l = '-r:"%s"' % dep
-            lines.append(l)
-        lines += ['"%s"' % s for s in sources]
-        rsp = outdir / (name + ".rsp")
-        rsp.write_text("\n".join(lines) + "\n")
+        rsp = us.compile_rsp(name, a["opts"], sources, outdir, ref_of)
         r = subprocess.run([str(host), str(csc), "@" + str(rsp)], cwd=str(project),
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
         return r.stdout

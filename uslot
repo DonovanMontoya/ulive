@@ -1003,13 +1003,43 @@ def rsp_arg(line):
 
 
 def rsp_value(line):
-    v = line.split(":", 1)[1].strip()
-    return v[1:-1] if len(v) > 1 and v[0] == '"' and v[-1] == '"' else v
+    return rsp_arg(line.split(":", 1)[1])
 
 
 def is_source(line):
     a = rsp_arg(line)
     return a.endswith(".cs") and not a.startswith(("-", "/"))
+
+
+def dependents(asm, deps, want):
+    """Assemblies in want, plus every assembly that references one of them."""
+    want = set(want)
+    grew = True
+    while grew:
+        more = {n for n in asm if n not in want and deps[n] & want}
+        grew = bool(more)
+        want |= more
+    return want
+
+
+def compile_rsp(name, opts, sources, outdir, ref_of):
+    """Write one assembly's response file, with its output and rebuilt references under outdir."""
+    lines = []
+    outdir = Path(outdir)
+    for l in opts:
+        if l.startswith("-out:"):
+            l = '-out:"%s"' % (outdir / (name + ".dll"))
+        elif l.startswith("-refout:"):
+            l = '-refout:"%s"' % (outdir / (name + ".ref.dll"))
+        elif l.startswith(("-r:", "-reference:")) and rsp_value(l) in ref_of:
+            dep = outdir / (ref_of[rsp_value(l)] + ".ref.dll")
+            if dep.is_file():
+                l = '-r:"%s"' % dep
+        lines.append(l)
+    lines += ['"%s"' % s for s in sources]
+    rsp = outdir / (name + ".rsp")
+    rsp.write_text("\n".join(lines) + "\n")
+    return rsp
 
 
 def unity_ignores(rel):
@@ -1126,11 +1156,7 @@ def cmd_compile(args):
             if sorted(a["sources"]) != sorted(listed[n]) or \
                     any((work / src).stat().st_mtime > stamp for src in a["sources"]):
                 want.add(n)
-        grew = True
-        while grew:
-            more = {n for n in asm if n not in want and deps[n] & want}
-            grew = bool(more)
-            want |= more
+        want = dependents(asm, deps, want)
         if not want:
             for n in notes:
                 say("note: " + n)
@@ -1141,20 +1167,7 @@ def cmd_compile(args):
         a = asm[name]
         if not a["sources"]:
             return name, 0, ""
-        lines = []
-        for l in a["opts"]:
-            if l.startswith("-out:"):
-                l = '-out:"%s"' % (outdir / (name + ".dll"))
-            elif l.startswith("-refout:"):
-                l = '-refout:"%s"' % (outdir / (name + ".ref.dll"))
-            elif l.startswith(("-r:", "-reference:")) and rsp_value(l) in ref_of:
-                dep = outdir / (ref_of[rsp_value(l)] + ".ref.dll")
-                if dep.is_file():
-                    l = '-r:"%s"' % dep
-            lines.append(l)
-        lines += ['"%s"' % s for s in a["sources"]]
-        rsp = outdir / (name + ".rsp")
-        rsp.write_text("\n".join(lines) + "\n")
+        rsp = compile_rsp(name, a["opts"], a["sources"], outdir, ref_of)
         r = subprocess.run([str(host), str(csc), "@" + str(rsp)], cwd=str(work),
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
         return name, r.returncode, r.stdout
